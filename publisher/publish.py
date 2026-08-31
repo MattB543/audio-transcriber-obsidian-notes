@@ -36,6 +36,7 @@ from typing import Literal, TypedDict
 import yaml
 
 import config
+from publisher import tweet
 
 logger = logging.getLogger(__name__)
 
@@ -400,6 +401,90 @@ def _truncate_preview(body: str, limit: int) -> str:
     return window.rstrip()
 
 
+_TWEET_SIDECAR_CACHE: dict | None = None
+
+
+def _tweet_sidecar() -> dict:
+    """Load the tweet media/author sidecar once per process."""
+    global _TWEET_SIDECAR_CACHE
+    if _TWEET_SIDECAR_CACHE is None:
+        _TWEET_SIDECAR_CACHE = tweet.load_sidecar(
+            getattr(config, "TWEET_MEDIA_SIDECAR", None)
+        )
+    return _TWEET_SIDECAR_CACHE
+
+
+def _build_tweet_md(
+    *,
+    title: str,
+    description: str,
+    comment: str,
+    source_url: str,
+    created_iso: str,
+    clipping_body: str,
+    back_link: str = "/consuming/",
+) -> str:
+    """Build a /consuming page for an X bookmark, rendered as real tweet cards.
+
+    Deliberately unlike :func:`_build_consuming_md`: no mirrored-prose preview,
+    no 1000-character fade, no "read the full version" call-to-action. A tweet
+    is short and self-contained, so it is shown whole; a long THREAD is folded
+    instead, by :func:`publisher.tweet.render_thread`.
+
+    The page's ``<h1>`` is suppressed via ``hideTitle`` (Layout.astro keeps it
+    in the DOM for screen readers and SEO). The title is a mechanical
+    ``@handle - first 60 chars`` slug-source, so printing it above a card that
+    repeats the same words just reads as a stutter.
+    """
+    handle = ""
+    m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/", source_url or "")
+    if m:
+        handle = m.group(1)
+
+    tweet.MEDIA_PROXY_PREFIX = getattr(config, "TWEET_MEDIA_PROXY", "/tw")
+    sidecar = _tweet_sidecar()
+    info = tweet.author_info(handle, sidecar)
+    tweets = tweet.parse_note(
+        clipping_body or "",
+        name=info.get("name", ""),
+        handle=handle,
+        date=(created_iso or "").strip(),
+    )
+    tweet.enrich(tweets, tweet.tweet_id_from_url(source_url), sidecar)
+
+    lines: list[str] = [
+        "---",
+        f"title: {_yaml_dump_str(title)}",
+        "layout: ../../layouts/Layout.astro",
+        f"backLink: {back_link}",
+        "backText: Consuming",
+        "source: clipping",
+        "kind: tweet",
+        "hideTitle: true",
+        f"created: {created_iso}",
+        f"description: {_yaml_dump_str(description)}",
+        "---",
+        "",
+    ]
+
+    comment_text = (comment or "").strip()
+    if comment_text:
+        comment_html = html.escape(comment_text).replace("\n", "<br>")
+        lines.append(f'<div class="tw-comment"><p>{comment_html}</p></div>')
+        lines.append("")
+
+    lines.append(tweet.render_thread(tweets, sidecar, source_url=source_url))
+    lines.append("")
+
+    if source_url:
+        href = html.escape(source_url, quote=True)
+        lines.append(
+            f'<p class="tw-source"><a href="{href}" rel="noopener nofollow">View on X →</a></p>'
+        )
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _build_consuming_md(
     *,
     title: str,
@@ -563,7 +648,7 @@ def _read_source_frontmatter_field(source_path: Path, field: str) -> str | None:
 
 def _write_source_published_at(source_path: Path, iso_timestamp: str) -> bool:
     """Update (or insert) the ``published_at`` field in the source's
-    frontmatter, atomically. Returns True on success.
+    frontmatter, in place. Returns True on success.
 
     Race-safe against Obsidian/sync re-saving the file: we capture the
     file's ``mtime_ns`` before reading, and refuse to write if the file
@@ -634,11 +719,16 @@ def _write_source_published_at(source_path: Path, iso_timestamp: str) -> bool:
         return False
 
     try:
-        # Atomic-ish: write to .tmp + replace. Same-dir keeps it on the
-        # same volume so os.replace is atomic on NTFS.
-        tmp = source_path.with_suffix(source_path.suffix + ".tmp")
-        tmp.write_text(new_doc, encoding="utf-8")
-        tmp.replace(source_path)
+        # Write IN PLACE -- deliberately NOT tmp + os.replace(). On Windows,
+        # replacing the file creates a new NTFS record with a fresh creation
+        # timestamp, and Obsidian's "Created date" sort reads that filesystem
+        # timestamp (not frontmatter `created:`). A replace() here stamped
+        # every published clipping with the publish time and shot them to the
+        # top of the vault sort. In-place truncate+write keeps the creation
+        # time and only bumps mtime. The mtime re-check above already covers
+        # the concurrent-edit case this used to guard against.
+        with open(source_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(new_doc)
         return True
     except OSError as exc:
         logger.warning("Failed to write published_at to %s: %s", source_path, exc)
@@ -1630,16 +1720,29 @@ def publish_clipping(
     back_link = _site_url_path(
         os.environ.get("NOTES_SITE_CONSUMING_SUBDIR", "src/pages/consuming")
     )
-    consuming_md = _build_consuming_md(
-        title=source_title,
-        description=description,
-        comment=comment,
-        source_url=source_url,
-        authors=authors,
-        created_iso=created_iso,
-        clipping_body=clipping_body,
-        back_link=back_link,
-    )
+    # An X bookmark is a tweet, not an article: it gets tweet cards, a thread
+    # fold, and playable video rather than a faded prose preview.
+    if tweet.is_tweet_clipping(fm, source_url):
+        consuming_md = _build_tweet_md(
+            title=source_title,
+            description=description,
+            comment=comment,
+            source_url=source_url,
+            created_iso=created_iso,
+            clipping_body=clipping_body,
+            back_link=back_link,
+        )
+    else:
+        consuming_md = _build_consuming_md(
+            title=source_title,
+            description=description,
+            comment=comment,
+            source_url=source_url,
+            authors=authors,
+            created_iso=created_iso,
+            clipping_body=clipping_body,
+            back_link=back_link,
+        )
     content_hash = _compute_clipping_content_hash(
         source_title, comment, clipping_body
     )

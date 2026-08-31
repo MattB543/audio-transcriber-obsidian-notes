@@ -431,14 +431,20 @@ def _iter_candidate_files(transcript_dir: Path) -> Iterable[Path]:
 
 
 def _iter_candidate_clippings(clippings_dir: Path) -> Iterable[Path]:
-    """Yield `*.md` clipping files in ``clippings_dir``.
+    """Yield `*.md` clipping files in ``clippings_dir``, recursively.
 
     Skips the dir entirely if it doesn't exist (we never auto-create it — see
     config.py). Unlike transcripts there is no `.raw.md` convention here.
+
+    Recursive so bulk-imported clippings can live in a subfolder (e.g.
+    ``X Bookmarks/``) without burying the hand-clipped notes in the root. This
+    is safe because publishing is still gated on the `publish` tag — an
+    untagged file anywhere under the tree is ignored — and `_is_clipping_source`
+    already routes nested paths correctly (it uses ``relative_to``).
     """
     if not clippings_dir.exists():
         return
-    for p in sorted(clippings_dir.glob("*.md")):
+    for p in sorted(clippings_dir.rglob("*.md")):
         yield p
 
 

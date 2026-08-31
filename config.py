@@ -87,6 +87,22 @@ CLIPPING_COMMENT_FIELD: str = os.environ.get("NOTES_CLIPPING_COMMENT_FIELD", "co
 # version at the source" call-to-action. Bodies at or under this length are
 # shown in full (they're already complete). See publisher.publish._build_consuming_md.
 CLIPPING_PREVIEW_CHARS: int = int(os.environ.get("NOTES_CLIPPING_PREVIEW_CHARS", "1000"))
+# Path prefix the SITE proxies twimg media under (see the site's netlify.toml).
+# Tweet pages rewrite pbs/video.twimg.com URLs to this origin so tracking
+# protection cannot blank them out. Set to "" to hotlink twimg directly.
+TWEET_MEDIA_PROXY: str = os.environ.get("NOTES_TWEET_MEDIA_PROXY", "/tw")
+
+# Sidecar produced by twitter-time-turner's `build_tweet_media.py`: per-tweet
+# media (including the mp4 that makes a video actually playable, which the
+# Obsidian note never carries) and per-author avatars. Purely additive -- when
+# unset or missing, tweet pages fall back to poster stills and monogram
+# avatars, and publishing proceeds normally. See publisher.tweet.
+_tweet_sidecar_raw = os.environ.get("NOTES_TWEET_MEDIA_SIDECAR")
+TWEET_MEDIA_SIDECAR: Path | None = (
+    Path(os.path.expandvars(_tweet_sidecar_raw.strip())).expanduser()
+    if _tweet_sidecar_raw and _tweet_sidecar_raw.strip()
+    else None
+)
 
 # --- repo-local paths -------------------------------------------------------
 DRAFTS_DIR: Path = NP_ROOT / "drafts"
