@@ -482,7 +482,9 @@ def _build_tweet_md(
             f'<p class="tw-source"><a href="{href}" rel="noopener nofollow">View on X →</a></p>'
         )
         lines.append("")
-    return "\n".join(lines)
+    # Thread + sidecar go back to the caller so the feed card can be rendered
+    # once slug-collision resolution has settled the permalink.
+    return "\n".join(lines), tweets, sidecar
 
 
 def _build_consuming_md(
