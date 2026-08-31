@@ -517,7 +517,9 @@ def _quoted_html(q: Quoted | None) -> str:
     return f'<blockquote class="tw-quote">{inner}</blockquote>'
 
 
-def _tweet_html(t: Tweet, sidecar: dict, *, source_url: str = "") -> str:
+def _tweet_html(
+    t: Tweet, sidecar: dict, *, source_url: str = "", permalink: str = ""
+) -> str:
     info = author_info(t.handle, sidecar)
     name = t.name or info.get("name") or (f"@{t.handle}" if t.handle else "")
     head = [_avatar_html(t, sidecar)]
@@ -542,9 +544,13 @@ def _tweet_html(t: Tweet, sidecar: dict, *, source_url: str = "") -> str:
     meta = ""
     if t.date:
         d = html.escape(t.date)
+        # In the feed the date is the entry's permalink; on the entry's own
+        # page it points back at the tweet on X.
+        href = permalink or (source_url if t.is_bookmark else "")
+        rel = "" if permalink else ' rel="noopener nofollow"'
         meta = (
-            f'<a class="tw-date" href="{html.escape(source_url, quote=True)}" rel="noopener nofollow">{d}</a>'
-            if (t.is_bookmark and source_url)
+            f'<a class="tw-date" href="{html.escape(href, quote=True)}"{rel}>{d}</a>'
+            if href
             else f'<span class="tw-date">{d}</span>'
         )
     head.append(f'<div class="tw-head"><div class="tw-who">{"".join(who)}</div>{meta}</div>')
@@ -571,20 +577,48 @@ def _tweet_html(t: Tweet, sidecar: dict, *, source_url: str = "") -> str:
 VISIBLE_WHEN_COLLAPSED = 3
 
 
-def _toggle_html() -> str:
-    """The "Show full tweets" switch.
+def toggle_html() -> str:
+    """The "Show full tweets" control.
 
-    A bare checkbox plus sibling CSS selectors -- the compressed view is pure
-    CSS, so it works with JavaScript disabled. Layout.astro adds a small script
-    on top purely to REMEMBER the choice across pages; the toggle itself does
-    not depend on it.
+    A bare checkbox plus CSS -- the compressed view needs no JavaScript. The
+    styles hang off `article:has(.tw-full-input:not(:checked))` rather than a
+    sibling combinator, so the control works wherever it sits in the document:
+    beside the thread on a tweet page, or once at the top of the /consuming
+    feed governing every card below it.
+
+    Layout.astro adds a small script purely to REMEMBER the choice across
+    pages; the toggle itself does not depend on it.
     """
     return (
         '<input type="checkbox" id="tw-full" class="tw-full-input" checked>'
         '<label class="tw-full-label" for="tw-full">'
-        '<span class="tw-switch" aria-hidden="true"></span>'
+        '<span class="tw-box" aria-hidden="true"></span>'
         '<span class="tw-full-text">Show full tweets</span>'
         "</label>"
+    )
+
+
+def render_feed_card(
+    tweets: list[Tweet],
+    sidecar: dict,
+    *,
+    permalink: str,
+) -> str:
+    """One card for the /consuming feed: the bookmarked tweet, nothing else.
+
+    Thread context stays on the entry's own page -- inlining 754 full threads
+    into one feed would be unreadable and enormous. The date links to that page
+    rather than to x.com, so the card doubles as the entry's permalink.
+
+    `data-slug` is the idempotency marker the index updater matches on when
+    replacing an entry, mirroring what `](/consuming/<slug>)` does for a bullet.
+    """
+    if not tweets:
+        return ""
+    slug = permalink.rstrip("/").rsplit("/", 1)[-1]
+    card = _tweet_html(tweets[-1], sidecar, source_url="", permalink=permalink)
+    return (
+        f'<div class="feed-tweet" data-slug="{html.escape(slug, quote=True)}">{card}</div>'
     )
 
 
@@ -613,7 +647,7 @@ def render_thread(
         # The checkbox must PRECEDE the thread: the compressed styles hang off
         # `.tw-full-input:not(:checked) ~ .tw-thread`, and `~` only reaches
         # later siblings.
-        toggle = _toggle_html() if with_toggle else ""
+        toggle = toggle_html() if with_toggle else ""
         return f'<div class="tw-wrap">{toggle}<div class="tw-thread">{inner}</div></div>'
 
     if len(tweets) <= VISIBLE_WHEN_COLLAPSED:

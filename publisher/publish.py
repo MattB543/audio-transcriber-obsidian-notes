@@ -423,7 +423,7 @@ def _build_tweet_md(
     created_iso: str,
     clipping_body: str,
     back_link: str = "/consuming/",
-) -> str:
+) -> tuple[str, list, dict]:
     """Build a /consuming page for an X bookmark, rendered as real tweet cards.
 
     Deliberately unlike :func:`_build_consuming_md`: no mirrored-prose preview,
@@ -973,6 +973,7 @@ def _update_consuming_index(
     description: str,
     entry_date: date,
     domain: str = "",
+    entry_html: str = "",
 ) -> bool:
     """Insert (or update in place) a clipping bullet in the /consuming index.
 
@@ -996,15 +997,32 @@ def _update_consuming_index(
     """
     year = entry_date.year
     month_name = _MONTH_NAMES[entry_date.month - 1]
-    bullet = _consuming_index_bullet(title, slug, description, domain)
+    # A tweet goes into the feed as a rendered card; everything else as the
+    # one-line bullet. `entry_html` is a single line -- tweet text encodes its
+    # newlines as `&#10;` -- so it slots into the same line-based machinery.
+    bullet = entry_html or _consuming_index_bullet(title, slug, description, domain)
     link_marker = f"](/consuming/{slug})"
+    card_marker = f'data-slug="{slug}"'
 
     original = index_path.read_text(encoding="utf-8")
     # Preserve trailing-newline style: splitlines() drops it; we re-add below.
     lines = original.splitlines()
 
-    # --- 1. drop any existing bullet for this slug (idempotency). ---
-    lines = [ln for ln in lines if link_marker not in ln]
+    # --- 1. drop any existing entry for this slug (idempotency). ---
+    # Both markers, so an entry that was a bullet before becomes a card (and
+    # vice versa) instead of appearing twice.
+    lines = [
+        ln for ln in lines if link_marker not in ln and card_marker not in ln
+    ]
+    # Removing a card leaves behind the blank line that separated it, so squeeze
+    # runs of blanks back to one. Self-healing: republishing an entry any number
+    # of times cannot make the file drift.
+    squeezed: list[str] = []
+    for ln in lines:
+        if not ln.strip() and squeezed and not squeezed[-1].strip():
+            continue
+        squeezed.append(ln)
+    lines = squeezed
 
     # --- locate the trailing HTML comment block so we never insert past it. ---
     # Everything from the first `<!--` after the last content line is treated as
@@ -1104,7 +1122,10 @@ def _update_consuming_index(
     insert_at = target_month_idx + 1
     while insert_at < year_end and head[insert_at].strip() == "":
         insert_at += 1
-    head[insert_at:insert_at] = [bullet]
+    # A card is a raw HTML block, and per CommonMark such a block runs until
+    # a BLANK LINE -- without one the bullets right below it get swallowed into
+    # the block and render as literal "- **[Title]..." text.
+    head[insert_at:insert_at] = [bullet, ""] if entry_html else [bullet]
     _write_index(index_path, head, trailing, original)
     return True
 
@@ -1722,8 +1743,9 @@ def publish_clipping(
     )
     # An X bookmark is a tweet, not an article: it gets tweet cards, a thread
     # fold, and playable video rather than a faded prose preview.
+    tweet_doc: tuple[list, dict] | None = None
     if tweet.is_tweet_clipping(fm, source_url):
-        consuming_md = _build_tweet_md(
+        consuming_md, _tweets, _sidecar = _build_tweet_md(
             title=source_title,
             description=description,
             comment=comment,
@@ -1732,6 +1754,7 @@ def publish_clipping(
             clipping_body=clipping_body,
             back_link=back_link,
         )
+        tweet_doc = (_tweets, _sidecar)
     else:
         consuming_md = _build_consuming_md(
             title=source_title,
@@ -1816,6 +1839,11 @@ def publish_clipping(
     index_existed = index_path.exists()
     if index_existed:
         try:
+            entry_html = ""
+            if tweet_doc is not None:
+                entry_html = tweet.render_feed_card(
+                    tweet_doc[0], tweet_doc[1], permalink=f"/consuming/{slug}"
+                )
             _update_consuming_index(
                 index_path,
                 title=source_title,
@@ -1823,6 +1851,7 @@ def publish_clipping(
                 description=description,
                 entry_date=entry_date,
                 domain=_source_domain(source_url),
+                entry_html=entry_html,
             )
         except OSError as exc:
             # Recover: remove the page we copied so the tree doesn't go dirty
