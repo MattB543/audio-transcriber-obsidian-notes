@@ -249,13 +249,10 @@ Obsidian web clippings and routes them to `publisher.publish.publish_clipping`.
    source →" link. Bodies at/under the limit are shown in full with no fade/CTA.
    If truncated but no source URL was recorded, the fade `<div>` shows a plain
    "Full text not mirrored" note instead of a link.
-4. Update the consuming `index.md`: insert/replace a
-   `- **[Title](/consuming/Slug)** (domain) - description` bullet (the
-   ` (domain)` part — bare host from `_source_domain` — is omitted when there's
-   no source URL), grouped `## YYYY` →
-   `### Month` (years + months descending), idempotent on republish, preserving
-   the intro paragraph(s) and trailing structure comment.
-5. Stage BOTH the page and the index, commit `consuming: <title>`, push once.
+4. Nothing else is written. The site builds the section feed (paginated
+   `/links-and-tweets/`, plus `feed.json`) from every page's frontmatter at
+   deploy time; `created`, `kind` and `sourceUrl` are what it reads.
+5. Stage the page, commit `consuming: <title>`, push once.
 6. Content hash = `sha256(title + comment + body)` (separate from the
    transcript hash) so editing the comment OR the body republishes in place.
    Mirror the `published_at` writeback into the source clipping.

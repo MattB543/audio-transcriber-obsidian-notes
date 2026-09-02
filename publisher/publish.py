@@ -327,11 +327,29 @@ def _site_url_path(subdir: str) -> str:
     return f"/{norm}/"
 
 
+def _section_url_path() -> str:
+    """Public URL path of the clippings section, e.g. ``/consuming/``.
+
+    Derived from ``config.SITE_CONSUMING_DIR`` relative to ``config.SITE_ROOT``
+    -- the same setting that decides where the pages are written -- so the
+    directory and every link into it (back links, permalinks, feed cards) can
+    never disagree. Falls back to ``/consuming/`` when publishing is disabled.
+    """
+    root, section = config.SITE_ROOT, config.SITE_CONSUMING_DIR
+    if root is None or section is None:
+        return "/consuming/"
+    try:
+        rel = Path(section).resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        rel = Path(section)
+    return _site_url_path(rel.as_posix())
+
+
 def _comment_excerpt(comment: str) -> str:
-    """First N chars of the comment as a one-line meta/index description.
+    """First N chars of the comment as a one-line meta/feed description.
 
     Collapses whitespace and truncates at a word boundary + "..." just like
-    `_build_description`, so the /consuming index reads as a single tidy line.
+    `_build_description`, so the feed card and meta tag read as one tidy line.
     """
     text = re.sub(r"\s+", " ", (comment or "").strip())
     if not text:
@@ -423,6 +441,7 @@ def _build_tweet_md(
     created_iso: str,
     clipping_body: str,
     back_link: str = "/consuming/",
+    back_text: str = "Consuming",
 ) -> tuple[str, list, dict]:
     """Build a /consuming page for an X bookmark, rendered as real tweet cards.
 
@@ -457,11 +476,16 @@ def _build_tweet_md(
         f"title: {_yaml_dump_str(title)}",
         "layout: ../../layouts/Layout.astro",
         f"backLink: {back_link}",
-        "backText: Consuming",
+        f"backText: {back_text}",
         "source: clipping",
         "kind: tweet",
         "hideTitle: true",
         f"created: {created_iso}",
+        *(
+            [f"sourceUrl: {_yaml_dump_str(source_url.strip())}"]
+            if (source_url or "").strip()
+            else []
+        ),
         f"description: {_yaml_dump_str(description)}",
         "---",
         "",
@@ -497,6 +521,7 @@ def _build_consuming_md(
     created_iso: str,
     clipping_body: str,
     back_link: str = "/consuming/",
+    back_text: str = "Consuming",
 ) -> str:
     """Build the deterministic /consuming page markdown for a web clipping.
 
@@ -536,9 +561,14 @@ def _build_consuming_md(
         f"title: {_yaml_dump_str(title)}",
         "layout: ../../layouts/Layout.astro",
         f"backLink: {back_link}",
-        "backText: Consuming",
+        f"backText: {back_text}",
         "source: clipping",
         f"created: {created_iso}",
+        *(
+            [f"sourceUrl: {_yaml_dump_str(source_url.strip())}"]
+            if (source_url or "").strip()
+            else []
+        ),
         f"description: {_yaml_dump_str(description)}",
         "---",
         "",
@@ -919,232 +949,6 @@ def _working_tree_clean(cwd: Path) -> bool:
 def _current_head(cwd: Path) -> str:
     proc = _git(["rev-parse", "HEAD"], cwd=cwd)
     return proc.stdout.strip()
-
-
-# ---------------------------------------------------------------------------
-# Consuming index auto-update
-# ---------------------------------------------------------------------------
-
-_MONTH_NAMES = [
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December",
-]
-
-# Heading matchers. `## 2025` is a year section; `### October` is a month
-# section. We deliberately match on the heading level so a stray `## My
-# commentary`-style heading inside a paragraph never trips us.
-_YEAR_HEADING_RE = re.compile(r"^##\s+(?P<year>\d{4})\s*$")
-_MONTH_HEADING_RE = re.compile(r"^###\s+(?P<month>[A-Za-z]+)\s*$")
-
-
-def _parse_iso_date(value: str) -> date | None:
-    """Parse a ``YYYY-MM-DD`` (optionally with a time suffix) into a date.
-
-    Returns None if the leading 10 chars aren't a valid ISO date. Used for the
-    clipping's ``created`` field, which Obsidian writes as a bare date but the
-    user might hand-edit.
-    """
-    text = (value or "").strip()
-    if not text:
-        return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
-
-
-def _consuming_index_bullet(
-    title: str, slug: str, description: str, domain: str = ""
-) -> str:
-    """Build the single index bullet line for a clipping.
-
-    Shape: ``- **[Title](/consuming/Slug)** (domain) - description``. The
-    ``(domain)`` part is omitted entirely when ``domain`` is empty.
-    """
-    desc = re.sub(r"\s+", " ", (description or "").strip())
-    domain = (domain or "").strip()
-    suffix = f" ({domain})" if domain else ""
-    return f"- **[{title}](/consuming/{slug})**{suffix} - {desc}"
-
-
-def _update_consuming_index(
-    index_path: Path,
-    *,
-    title: str,
-    slug: str,
-    description: str,
-    entry_date: date,
-    domain: str = "",
-    entry_html: str = "",
-) -> bool:
-    """Insert (or update in place) a clipping bullet in the /consuming index.
-
-    The index is grouped ``## <YYYY>`` -> ``### <MonthName>`` with bullets like
-    ``- **[Title](/consuming/Slug)** - description``. We:
-
-      1. Remove any existing bullet line that links to ``/consuming/<slug>`` so
-         a republish updates in place (idempotent — no duplicate bullets).
-      2. Ensure a ``## <year>`` section exists (years descending) and a
-         ``### <month>`` subsection within it (months descending), creating
-         either heading if missing.
-      3. Insert the fresh bullet at the TOP of that month's bullet list
-         (reverse-chronological within the month).
-
-    The intro paragraph(s) above the first year heading and the trailing
-    ``<!-- Structure... -->`` comment are preserved by operating on the line
-    list, never a brittle whole-file regex.
-
-    Returns True if the file was written (always, on success). Raises OSError on
-    read/write failure (the caller treats that as a publish error).
-    """
-    year = entry_date.year
-    month_name = _MONTH_NAMES[entry_date.month - 1]
-    # A tweet goes into the feed as a rendered card; everything else as the
-    # one-line bullet. `entry_html` is a single line -- tweet text encodes its
-    # newlines as `&#10;` -- so it slots into the same line-based machinery.
-    bullet = entry_html or _consuming_index_bullet(title, slug, description, domain)
-    link_marker = f"](/consuming/{slug})"
-    card_marker = f'data-slug="{slug}"'
-
-    original = index_path.read_text(encoding="utf-8")
-    # Preserve trailing-newline style: splitlines() drops it; we re-add below.
-    lines = original.splitlines()
-
-    # --- 1. drop any existing entry for this slug (idempotency). ---
-    # Both markers, so an entry that was a bullet before becomes a card (and
-    # vice versa) instead of appearing twice.
-    lines = [
-        ln for ln in lines if link_marker not in ln and card_marker not in ln
-    ]
-    # Removing a card leaves behind the blank line that separated it, so squeeze
-    # runs of blanks back to one. Self-healing: republishing an entry any number
-    # of times cannot make the file drift.
-    squeezed: list[str] = []
-    for ln in lines:
-        if not ln.strip() and squeezed and not squeezed[-1].strip():
-            continue
-        squeezed.append(ln)
-    lines = squeezed
-
-    # --- locate the trailing HTML comment block so we never insert past it. ---
-    # Everything from the first `<!--` after the last content line is treated as
-    # the trailing structure comment and kept at the bottom.
-    trailing_start = len(lines)
-    for i, ln in enumerate(lines):
-        if ln.lstrip().startswith("<!--"):
-            trailing_start = i
-            break
-    head = lines[:trailing_start]
-    trailing = lines[trailing_start:]
-
-    # --- 2/3. find or create the year + month section within `head`. ---
-    # Collect indices of all year headings.
-    year_positions: list[tuple[int, int]] = []  # (line_index, year_value)
-    for i, ln in enumerate(head):
-        m = _YEAR_HEADING_RE.match(ln)
-        if m:
-            year_positions.append((i, int(m.group("year"))))
-
-    def _section_bounds(start_idx: int, heading_re: re.Pattern[str]) -> int:
-        """Return the end index (exclusive) of the section starting at
-        ``start_idx`` (whose heading is at start_idx). The section ends at the
-        next heading of the SAME level, or end of ``head``."""
-        for j in range(start_idx + 1, len(head)):
-            if heading_re.match(head[j]):
-                return j
-        return len(head)
-
-    target_year_idx: int | None = None
-    for idx, yr in year_positions:
-        if yr == year:
-            target_year_idx = idx
-            break
-
-    if target_year_idx is None:
-        # Create a new `## <year>` section. Insert so years stay DESCENDING.
-        # Find the first existing year that is smaller than ours; insert before
-        # its heading. If none smaller (or no years at all), append after the
-        # intro (i.e. at the end of `head`).
-        insert_at = len(head)
-        for idx, yr in year_positions:
-            if yr < year:
-                insert_at = idx
-                break
-        new_block = [f"## {year}", "", f"### {month_name}", "", bullet, ""]
-        # Ensure a blank line separates the new block from preceding content.
-        if insert_at > 0 and head[insert_at - 1].strip() != "":
-            new_block = [""] + new_block
-        head[insert_at:insert_at] = new_block
-        _write_index(index_path, head, trailing, original)
-        return True
-
-    # Year section exists. Find its bounds, then locate the month within it.
-    year_end = _section_bounds(target_year_idx, _YEAR_HEADING_RE)
-    month_positions: list[tuple[int, str]] = []  # (line_index, month_name)
-    for j in range(target_year_idx + 1, year_end):
-        m = _MONTH_HEADING_RE.match(head[j])
-        if m:
-            month_positions.append((j, m.group("month")))
-
-    target_month_idx: int | None = None
-    for idx, mn in month_positions:
-        if mn.lower() == month_name.lower():
-            target_month_idx = idx
-            break
-
-    target_month_num = entry_date.month
-
-    def _month_num(name: str) -> int:
-        try:
-            return _MONTH_NAMES.index(name.capitalize()) + 1
-        except ValueError:
-            return 0
-
-    if target_month_idx is None:
-        # Create a new `### <month>` subsection within this year. Months
-        # DESCENDING: insert before the FIRST existing month smaller than ours.
-        # If ours is the newest, the first existing month is already smaller, so
-        # we land right after the `## <year>` heading (top of year). If ours is
-        # the oldest, no existing month is smaller, so the default `year_end`
-        # appends it after the last month in this year's section.
-        insert_at = year_end
-        for idx, mn in month_positions:
-            if _month_num(mn) < target_month_num:
-                insert_at = idx
-                break
-        new_block = [f"### {month_name}", "", bullet, ""]
-        if insert_at > 0 and head[insert_at - 1].strip() != "":
-            new_block = [""] + new_block
-        head[insert_at:insert_at] = new_block
-        _write_index(index_path, head, trailing, original)
-        return True
-
-    # Month subsection exists: insert the bullet at the TOP of its list (just
-    # after the `### <month>` heading and any blank line).
-    insert_at = target_month_idx + 1
-    while insert_at < year_end and head[insert_at].strip() == "":
-        insert_at += 1
-    # A card is a raw HTML block, and per CommonMark such a block runs until
-    # a BLANK LINE -- without one the bullets right below it get swallowed into
-    # the block and render as literal "- **[Title]..." text.
-    head[insert_at:insert_at] = [bullet, ""] if entry_html else [bullet]
-    _write_index(index_path, head, trailing, original)
-    return True
-
-
-def _write_index(
-    index_path: Path,
-    head: list[str],
-    trailing: list[str],
-    original: str,
-) -> None:
-    """Join head + trailing back into a document and write it, preserving the
-    original file's trailing-newline style."""
-    new_lines = head + trailing
-    new_doc = "\n".join(new_lines)
-    if original.endswith("\n"):
-        new_doc += "\n"
-    index_path.write_text(new_doc, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1658,8 +1462,9 @@ def publish_clipping(
 
       - writes a ``/consuming/<Slug>`` page (Title-Case-hyphen slug) built from
         the clipping's frontmatter + body via :func:`_build_consuming_md`,
-      - ALSO updates the consuming ``index.md`` and stages BOTH the new page and
-        the index in the SAME commit, pushed once,
+      - writes NOTHING else: the site builds its /links-and-tweets feed and
+        feed.json from every page's frontmatter (``created``, ``kind``,
+        ``sourceUrl``) at deploy time,
       - hashes (title + comment + body) so editing the comment OR the body
         triggers a republish (kept separate from the transcript hash).
 
@@ -1716,14 +1521,13 @@ def publish_clipping(
     comment = "" if comment_raw is None else str(comment_raw).strip()
 
     # `created` may be a date object (PyYAML parses bare dates), a string, or
-    # missing. Fall back to today's date so the page + index always have one.
+    # missing. Fall back to today's date so the page always has one -- the
+    # site's feed sorts on it.
     raw_created = fm.get("created")
     if raw_created is None or str(raw_created).strip() == "":
         created_iso = date.today().isoformat()
-        entry_date = date.today()
     else:
         created_iso = str(raw_created).strip()
-        entry_date = _parse_iso_date(created_iso) or date.today()
 
     clipping_description = ""
     raw_desc = fm.get("description")
@@ -1740,12 +1544,9 @@ def publish_clipping(
     else:
         description = source_title
 
-    back_link = _site_url_path(
-        os.environ.get("NOTES_SITE_CONSUMING_SUBDIR", "src/pages/consuming")
-    )
+    back_link = _section_url_path()
     # An X bookmark is a tweet, not an article: it gets tweet cards, a thread
     # fold, and playable video rather than a faded prose preview.
-    tweet_doc: tuple[list, dict] | None = None
     if tweet.is_tweet_clipping(fm, source_url):
         consuming_md, _tweets, _sidecar = _build_tweet_md(
             title=source_title,
@@ -1755,8 +1556,8 @@ def publish_clipping(
             created_iso=created_iso,
             clipping_body=clipping_body,
             back_link=back_link,
+            back_text=config.SITE_CONSUMING_BACKTEXT,
         )
-        tweet_doc = (_tweets, _sidecar)
     else:
         consuming_md = _build_consuming_md(
             title=source_title,
@@ -1767,6 +1568,7 @@ def publish_clipping(
             created_iso=created_iso,
             clipping_body=clipping_body,
             back_link=back_link,
+            back_text=config.SITE_CONSUMING_BACKTEXT,
         )
     content_hash = _compute_clipping_content_hash(
         source_title, comment, clipping_body
@@ -1836,69 +1638,27 @@ def publish_clipping(
             status="error", slug=slug, error=f"Failed to copy to site: {exc}"
         )
 
-    # --- 9. update the consuming index.md (idempotent; in place on republish) ---
-    index_path = consuming_dir / "index.md"
-    index_existed = index_path.exists()
-    if index_existed:
-        try:
-            entry_html = ""
-            if tweet_doc is not None:
-                entry_html = tweet.render_feed_card(
-                    tweet_doc[0], tweet_doc[1], permalink=f"/consuming/{slug}"
-                )
-            _update_consuming_index(
-                index_path,
-                title=source_title,
-                slug=slug,
-                description=description,
-                entry_date=entry_date,
-                domain=_source_domain(source_url),
-                entry_html=entry_html,
-            )
-        except OSError as exc:
-            # Recover: remove the page we copied so the tree doesn't go dirty
-            # forever, then report the error.
-            try:
-                site_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return _result(
-                status="error",
-                slug=slug,
-                site_path=site_path,
-                error=f"Failed to update consuming index: {exc}",
-            )
-    else:
-        # No index to update -- publish the page anyway, just log it. We do not
-        # fabricate an index from scratch (its intro/structure is user-owned).
-        logger.warning(
-            "[clipping] consuming index %s does not exist; publishing the page "
-            "without an index entry.", index_path,
-        )
-
-    # --- 10. git add (page + index) ---
+    # --- 9. git add (the page, and only the page) ---
+    # The section feed (/links-and-tweets, its pages, feed.json) is built by
+    # Astro at deploy time from every entry's frontmatter, so publishing an
+    # entry is exactly one file. No index to edit, nothing to keep in order.
     rel_site_path = site_path.relative_to(site_root).as_posix()
     rel_paths = [rel_site_path]
-    if index_existed:
-        rel_paths.append(index_path.relative_to(site_root).as_posix())
     commit_message = f"consuming: {source_title}"
 
-    def _cleanup_page_and_index() -> None:
-        """Best-effort: remove the page + revert the index so the tree is clean
-        again after an add/commit failure."""
+    def _cleanup_page() -> None:
+        """Best-effort: remove the page so the tree is clean again after an
+        add/commit failure."""
         try:
             site_path.unlink(missing_ok=True)
         except OSError as unlink_exc:
             logger.warning("Could not unlink %s: %s", site_path, unlink_exc)
-        if index_existed:
-            # Restore the committed version of the index (discards our edit).
-            _git_ok(["checkout", "HEAD", "--", rel_paths[1]], cwd=site_root)
 
     try:
         _git(["add", "--", *rel_paths], cwd=site_root)
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
-        _cleanup_page_and_index()
+        _cleanup_page()
         # Unstage anything that did get staged before the failure.
         _git_ok(["reset", "HEAD", "--", *rel_paths], cwd=site_root)
         return _result(
@@ -1913,7 +1673,7 @@ def publish_clipping(
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
         _git_ok(["reset", "HEAD", "--", *rel_paths], cwd=site_root)
-        _cleanup_page_and_index()
+        _cleanup_page()
         return _result(
             status="error",
             slug=slug,
@@ -1955,9 +1715,8 @@ def publish_clipping(
         logger.error(msg)
 
         # P1-safe rollback, mirroring publish_note: soft-reset our commit, make
-        # sure ONLY our files are dirty, then targeted cleanup. Our commit
-        # touches the page AND (maybe) the index, so the "expected dirty set"
-        # is `rel_paths` rather than a single file.
+        # sure ONLY our files are dirty, then targeted cleanup. `rel_paths`
+        # is the set of files our commit touched (today: just the page).
         ok_parent, parent_out = _try_recovery_git(
             ["rev-parse", "HEAD~1"], site_root, "parent-sanity"
         )
@@ -2048,7 +1807,7 @@ def publish_clipping(
                 commit_sha=commit_sha, error=recovery_msg,
             )
 
-        # Targeted cleanup: unstage our files, remove the page, restore the index.
+        # Targeted cleanup: unstage our files, remove the page.
         ok_unstage, unstage_out = _try_recovery_git(
             ["reset", "HEAD", "--", *rel_paths], site_root, "unstage-our-files"
         )
@@ -2072,11 +1831,6 @@ def publish_clipping(
             logger.warning(
                 "Could not unlink %s after push rollback: %s",
                 site_path, unlink_exc,
-            )
-        if index_existed:
-            _try_recovery_git(
-                ["checkout", "HEAD", "--", rel_paths[1]],
-                site_root, "restore-index",
             )
 
         logger.warning(

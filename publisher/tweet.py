@@ -463,7 +463,11 @@ def _media_html(media: list[Media]) -> str:
                 f'<div class="tw-media-missing">{html.escape(m.alt or "media")} not captured</div>'
             )
             continue
-        alt = html.escape(m.alt or ("Video" if m.kind != "photo" else "Image"), quote=True)
+        # X alt text can be multi-line; a literal newline inside the attribute
+        # would break the one-line card invariant the feed index relies on.
+        alt = html.escape(
+            m.alt or ("Video" if m.kind != "photo" else "Image"), quote=True
+        ).replace("\n", "&#10;")
         poster = html.escape(proxy_url(m.poster), quote=True)
         if m.kind in ("video", "animated_gif") and m.src:
             src = html.escape(proxy_url(m.src), quote=True)
@@ -595,30 +599,6 @@ def toggle_html() -> str:
         '<span class="tw-box" aria-hidden="true"></span>'
         '<span class="tw-full-text">Show full tweets</span>'
         "</label>"
-    )
-
-
-def render_feed_card(
-    tweets: list[Tweet],
-    sidecar: dict,
-    *,
-    permalink: str,
-) -> str:
-    """One card for the /consuming feed: the bookmarked tweet, nothing else.
-
-    Thread context stays on the entry's own page -- inlining 754 full threads
-    into one feed would be unreadable and enormous. The date links to that page
-    rather than to x.com, so the card doubles as the entry's permalink.
-
-    `data-slug` is the idempotency marker the index updater matches on when
-    replacing an entry, mirroring what `](/consuming/<slug>)` does for a bullet.
-    """
-    if not tweets:
-        return ""
-    slug = permalink.rstrip("/").rsplit("/", 1)[-1]
-    card = _tweet_html(tweets[-1], sidecar, source_url="", permalink=permalink)
-    return (
-        f'<div class="feed-tweet" data-slug="{html.escape(slug, quote=True)}">{card}</div>'
     )
 
 

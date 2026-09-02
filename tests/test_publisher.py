@@ -210,6 +210,7 @@ def tmp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "SITE_ROOT", site)
     monkeypatch.setattr(config, "SITE_NOTES_DIR", notes_dir)
     monkeypatch.setattr(config, "SITE_CONSUMING_DIR", consuming_dir)
+    monkeypatch.setattr(config, "SITE_CONSUMING_BACKTEXT", "Consuming")
     monkeypatch.setattr(config, "CLIPPINGS_DIR", clippings_dir)
     monkeypatch.setattr(config, "CLIPPING_COMMENT_FIELD", "comment")
     monkeypatch.setattr(config, "PUBLISH_ENABLED", True)

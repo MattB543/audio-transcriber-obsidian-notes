@@ -1,14 +1,12 @@
 """Tweet-page rendering contracts.
 
 These cover the seams that broke in practice and that the rest of the suite
-does not touch: the builder's return shape, the one-line invariant that lets a
-card slot into the index's line-based machinery, and the CommonMark blank-line
-rule that decides whether bullets below a card survive.
+does not touch: the builder's return shape, the frontmatter the site's feed is
+built from, and alt text that must never carry a literal newline.
 """
 from __future__ import annotations
 
 import sys
-from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,10 +15,18 @@ from publisher import publish as P  # noqa: E402
 from publisher import tweet as T  # noqa: E402
 
 NOTE_BODY = "We're launching!\n\nSecond paragraph with a link https://example.com/x\n"
+TWEET_URL = "https://x.com/0xthestudents/status/2044156234958508356"
 
 
-def _tweets():
-    return T.parse_note(NOTE_BODY, name="The Students", handle="0xthestudents", date="2026-04-14")
+def _build():
+    return P._build_tweet_md(
+        title="@0xthestudents - We're launching",
+        description="d",
+        comment="",
+        source_url=TWEET_URL,
+        created_iso="2026-04-14",
+        clipping_body=NOTE_BODY,
+    )
 
 
 def test_build_tweet_md_returns_page_and_thread():
@@ -31,76 +37,33 @@ def test_build_tweet_md_returns_page_and_thread():
     because a str IS iterable, the failure surfaced as an unpack error rather
     than a TypeError, on every publish.
     """
-    out = P._build_tweet_md(
-        title="@0xthestudents - We're launching",
-        description="d",
-        comment="",
-        source_url="https://x.com/0xthestudents/status/2044156234958508356",
-        created_iso="2026-04-14",
-        clipping_body=NOTE_BODY,
-    )
+    out = _build()
     assert isinstance(out, tuple) and len(out) == 3, "expected (md, tweets, sidecar)"
     md, tweets, sidecar = out
     assert isinstance(md, str) and md.startswith("---")
-    assert isinstance(tweets, list) and tweets, "thread must come back for the feed card"
+    assert isinstance(tweets, list) and tweets
     assert isinstance(sidecar, dict)
 
 
-def test_feed_card_is_a_single_line():
-    """The index inserts entries line by line, so a card must not contain a
-    newline -- tweet text encodes its own as `&#10;` for exactly this reason."""
-    card = T.render_feed_card(_tweets(), {"media": {}, "authors": {}}, permalink="/consuming/Slug")
-    assert card, "expected a card"
-    assert "\n" not in card, "a multi-line card would corrupt the index"
-    assert 'data-slug="Slug"' in card, "card needs its idempotency marker"
+def test_page_frontmatter_feeds_the_site_index():
+    """The site builds /links-and-tweets from each page's frontmatter: `kind`
+    tells it to lift the bookmarked tweet's HTML, `sourceUrl` is what a click
+    opens, `created` is the sort key."""
+    md, _, _ = _build()
+    fm = md.split("---", 2)[1]
+    assert "kind: tweet" in fm
+    assert f'sourceUrl: "{TWEET_URL}"' in fm
+    assert "created: 2026-04-14" in fm
+    # exactly one bookmarked tweet for the feed to lift
+    assert md.count('<article class="tw-tweet tw-bookmark">') == 1
 
 
-def test_card_in_index_keeps_following_bullets_intact(tmp_path: Path):
-    """A raw HTML block runs until a blank line, so a card written without one
-    swallows the bullets under it and they render as literal text."""
-    index = tmp_path / "index.md"
-    index.write_text(
-        "---\ntitle: t\n---\n\nintro\n\n## 2026\n\n### April\n\n"
-        "- **[Existing](/consuming/Existing)** - already here\n",
-        encoding="utf-8",
+def test_media_alt_text_never_contains_a_literal_newline():
+    """@simonw's bookmark had 17 lines of alt text on its screenshot. Inside
+    alt="..." a literal newline is legal HTML, but it breaks every tool that
+    treats a card as one line (the old index did; grep still does)."""
+    html = T._media_html(
+        [T.Media(kind="photo", poster="https://pbs.twimg.com/media/x.png", alt="line one\n    line two\nline three")]
     )
-    card = T.render_feed_card(_tweets(), {"media": {}, "authors": {}}, permalink="/consuming/New")
-    P._update_consuming_index(
-        index,
-        title="@0xthestudents - We're launching",
-        slug="New",
-        description="d",
-        entry_date=date(2026, 4, 14),
-        domain="x.com",
-        entry_html=card,
-    )
-    lines = index.read_text(encoding="utf-8").splitlines()
-    i = next(i for i, ln in enumerate(lines) if "feed-tweet" in ln)
-    assert lines[i + 1].strip() == "", "a card must be followed by a blank line"
-    assert any("- **[Existing]" in ln for ln in lines), "existing bullet must survive"
-
-
-def test_republish_converts_bullet_to_card_without_duplicating(tmp_path: Path):
-    """Entries published before the feed existed are bullets; republishing must
-    replace them, not leave both forms in the index."""
-    index = tmp_path / "index.md"
-    index.write_text(
-        "---\ntitle: t\n---\n\nintro\n\n## 2026\n\n### April\n\n"
-        "- **[@a - old](/consuming/Slug)** (x.com) - was a bullet\n",
-        encoding="utf-8",
-    )
-    card = T.render_feed_card(_tweets(), {"media": {}, "authors": {}}, permalink="/consuming/Slug")
-    for _ in range(3):  # idempotent across repeated republishes
-        P._update_consuming_index(
-            index,
-            title="@a - old",
-            slug="Slug",
-            description="d",
-            entry_date=date(2026, 4, 14),
-            domain="x.com",
-            entry_html=card,
-        )
-    text = index.read_text(encoding="utf-8")
-    assert text.count('data-slug="Slug"') == 1, "exactly one card"
-    assert "](/consuming/Slug)**" not in text, "the old bullet must be gone"
-    assert "\n\n\n" not in text, "blank lines must not accumulate"
+    assert "\n" not in html, html
+    assert "line one&#10;    line two&#10;line three" in html

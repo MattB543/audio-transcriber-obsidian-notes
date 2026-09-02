@@ -79,6 +79,13 @@ SITE_CONSUMING_DIR: Path | None = (
     if SITE_ROOT is not None
     else None
 )
+# Human name of that section, used as the "back" link text on every published
+# clipping page. The section's URL path is NOT configured separately: it is
+# derived from SITE_CONSUMING_DIR (see publisher.publish._section_url_path),
+# so the directory and the links into it can never disagree.
+SITE_CONSUMING_BACKTEXT: str = (
+    os.environ.get("NOTES_SITE_CONSUMING_BACKTEXT", "").strip() or "Consuming"
+)
 # Name of the clipping frontmatter field holding the user's commentary. The
 # clipping page renders this under a "## My commentary" heading when present.
 CLIPPING_COMMENT_FIELD: str = os.environ.get("NOTES_CLIPPING_COMMENT_FIELD", "comment")

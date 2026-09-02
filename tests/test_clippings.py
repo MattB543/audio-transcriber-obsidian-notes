@@ -27,13 +27,11 @@ import config  # noqa: E402
 from publisher import publish as publish_mod  # noqa: E402
 from publisher import watcher as watcher_mod  # noqa: E402
 from publisher.publish import (  # noqa: E402
-    _consuming_index_bullet,
     _consuming_slugify,
     _normalize_authors,
     _site_url_path,
     _source_domain,
     _strip_wikilink,
-    _update_consuming_index,
     publish_clipping,
 )
 from publisher.watcher import (  # noqa: E402
@@ -203,6 +201,7 @@ def tmp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "SITE_ROOT", site)
     monkeypatch.setattr(config, "SITE_NOTES_DIR", notes_dir)
     monkeypatch.setattr(config, "SITE_CONSUMING_DIR", consuming_dir)
+    monkeypatch.setattr(config, "SITE_CONSUMING_BACKTEXT", "Consuming")
     monkeypatch.setattr(config, "CLIPPINGS_DIR", clippings_dir)
     monkeypatch.setattr(config, "CLIPPING_COMMENT_FIELD", "comment")
     monkeypatch.setattr(config, "PUBLISH_ENABLED", True)
@@ -606,9 +605,11 @@ class TestPublishClippingGit:
             ["show", "--name-only", "--pretty=format:", "HEAD"], cwd=tmp_env.site
         ).stdout
         assert "src/pages/consuming/AI-Tools-for-Existential-Security-EA-Forum.md" in files
-        assert "src/pages/consuming/index.md" in files
+        assert "src/pages/consuming/index.md" not in files, files
 
-    def test_index_updated_with_bullet(self, tmp_env):
+    def test_page_carries_what_the_site_feed_needs(self, tmp_env):
+        """The site builds /links-and-tweets from each page's frontmatter, so
+        the page -- not an index -- has to carry the source URL and the date."""
         src = _make_clipping(
             tmp_env.clippings_dir,
             "clip_idx",
@@ -617,14 +618,15 @@ class TestPublishClippingGit:
         )
         result = publish_clipping(src)
         assert result["status"] == "published", result
-
-        index = (tmp_env.consuming_dir / "index.md").read_text(encoding="utf-8")
-        # November 2025 section created (months descending: Nov before Oct).
-        assert "### November" in index
-        slug = result["slug"]
-        assert f"](/consuming/{slug})" in index
-        # Bullet carries the source domain after the title link.
-        assert f"](/consuming/{slug})** (forum.effectivealtruism.org) - " in index, index
+        page = result["site_path"].read_text(encoding="utf-8")
+        fm = page.split("---", 2)[1]
+        assert 'sourceUrl: "https://forum.effectivealtruism.org/posts/abc/ai-tools"' in fm, fm
+        assert "created: 2025-11-27" in fm, fm
+        # Only the page was committed; no index is touched any more.
+        files = _git(
+            ["show", "--name-only", "--pretty=format:", "HEAD"], cwd=tmp_env.site
+        ).stdout
+        assert "index.md" not in files, files
 
     def test_writes_published_at_to_source(self, tmp_env):
         src = _make_clipping(tmp_env.clippings_dir, "clip_wb", comment="x")
@@ -680,9 +682,6 @@ class TestPublishClippingGit:
         assert len(matching) == 1, [p.name for p in matching]
         assert "REVISED take" in matching[0].read_text(encoding="utf-8")
 
-        # Index has exactly one bullet for the slug (idempotent).
-        index = (tmp_env.consuming_dir / "index.md").read_text(encoding="utf-8")
-        assert index.count(f"](/consuming/{slug})") == 1, index
 
     def test_disabled_guard_site_root_none(self, tmp_path: Path, monkeypatch):
         clippings_dir = tmp_path / "clippings"
@@ -843,186 +842,3 @@ class TestWatcherRouting:
 # ---------------------------------------------------------------------------
 # _update_consuming_index: structural correctness
 # ---------------------------------------------------------------------------
-
-
-class TestConsumingIndex:
-    def _seed(self, tmp_path: Path) -> Path:
-        p = tmp_path / "index.md"
-        p.write_text(_SEED_INDEX, encoding="utf-8")
-        return p
-
-    def test_existing_month_inserts_at_top(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="New October Thing",
-            slug="New-October-Thing",
-            description="desc",
-            entry_date=date(2025, 10, 15),
-        )
-        text = idx.read_text(encoding="utf-8")
-        # New bullet is ABOVE the existing Jim Rutt bullet within ### October.
-        new_pos = text.index("](/consuming/New-October-Thing)")
-        jim_pos = text.index("](/consuming/Jim-Rutt-on-Win-Win)")
-        assert new_pos < jim_pos, text
-
-    def test_new_month_in_existing_year_descending(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="A November Read",
-            slug="A-November-Read",
-            description="desc",
-            entry_date=date(2025, 11, 3),
-        )
-        text = idx.read_text(encoding="utf-8")
-        assert "### November" in text
-        # November (newer) must appear before October within 2025.
-        nov_pos = text.index("### November")
-        oct_pos = text.index("### October")
-        assert nov_pos < oct_pos, text
-
-    def test_older_month_inserts_after_newer(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="A September Read",
-            slug="A-September-Read",
-            description="desc",
-            entry_date=date(2025, 9, 3),
-        )
-        text = idx.read_text(encoding="utf-8")
-        sep_pos = text.index("### September")
-        oct_pos = text.index("### October")
-        assert oct_pos < sep_pos, "older month must come after newer"
-
-    def test_new_year_descending(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="A 2026 Read",
-            slug="A-2026-Read",
-            description="desc",
-            entry_date=date(2026, 1, 5),
-        )
-        text = idx.read_text(encoding="utf-8")
-        assert "## 2026" in text
-        y2026 = text.index("## 2026")
-        y2025 = text.index("## 2025")
-        assert y2026 < y2025, "newer year must come first"
-
-    def test_older_year_inserts_after(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="A 2024 Read",
-            slug="A-2024-Read",
-            description="desc",
-            entry_date=date(2024, 6, 5),
-        )
-        text = idx.read_text(encoding="utf-8")
-        y2024 = text.index("## 2024")
-        y2025 = text.index("## 2025")
-        assert y2025 < y2024, "older year must come after newer"
-
-    def test_idempotent_republish_updates_in_place(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        for desc in ("first desc", "second desc", "third desc"):
-            _update_consuming_index(
-                idx,
-                title="Repeated Read",
-                slug="Repeated-Read",
-                description=desc,
-                entry_date=date(2025, 11, 1),
-            )
-        text = idx.read_text(encoding="utf-8")
-        # Exactly one bullet, with the latest description.
-        assert text.count("](/consuming/Repeated-Read)") == 1, text
-        assert "third desc" in text
-        assert "first desc" not in text
-
-    def test_preserves_intro_and_trailing_comment(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="Whatever",
-            slug="Whatever",
-            description="desc",
-            entry_date=date(2025, 11, 1),
-        )
-        text = idx.read_text(encoding="utf-8")
-        # Intro paragraph preserved.
-        assert "A chronological log of things I'm reading" in text
-        # Trailing structure comment preserved and still at the very bottom.
-        assert "<!--" in text
-        assert "Structure for new entries" in text
-        # Nothing was inserted below the trailing comment.
-        comment_pos = text.index("<!--")
-        assert "](/consuming/Whatever)" in text
-        assert text.index("](/consuming/Whatever)") < comment_pos, (
-            "bullet must be above the trailing structure comment"
-        )
-
-    def test_frontmatter_h2_not_treated_as_year(self, tmp_path: Path):
-        # Sanity: the index frontmatter has no `## YYYY`, but make sure a
-        # heading-like intro line doesn't break year detection. Insert into a
-        # brand-new year to force the "no matching year" path.
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="Future Read",
-            slug="Future-Read",
-            description="desc",
-            entry_date=date(2099, 12, 1),
-        )
-        text = idx.read_text(encoding="utf-8")
-        assert "## 2099" in text
-        # Must be the first year section (descending), before 2025.
-        assert text.index("## 2099") < text.index("## 2025")
-
-    def test_bullet_with_domain(self):
-        bullet = _consuming_index_bullet(
-            "Stop Making Sense", "Stop-Making-Sense", "great film", "en.wikipedia.org"
-        )
-        assert bullet == (
-            "- **[Stop Making Sense](/consuming/Stop-Making-Sense)** "
-            "(en.wikipedia.org) - great film"
-        )
-
-    def test_bullet_without_domain(self):
-        bullet = _consuming_index_bullet(
-            "Stop Making Sense", "Stop-Making-Sense", "great film"
-        )
-        assert bullet == (
-            "- **[Stop Making Sense](/consuming/Stop-Making-Sense)** - great film"
-        )
-
-    def test_domain_threaded_through_update(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        _update_consuming_index(
-            idx,
-            title="Domain Read",
-            slug="Domain-Read",
-            description="desc",
-            entry_date=date(2025, 11, 1),
-            domain="en.wikipedia.org",
-        )
-        text = idx.read_text(encoding="utf-8")
-        assert "](/consuming/Domain-Read)** (en.wikipedia.org) - desc" in text, text
-
-    def test_idempotent_republish_with_domain(self, tmp_path: Path):
-        idx = self._seed(tmp_path)
-        for desc in ("first", "second"):
-            _update_consuming_index(
-                idx,
-                title="Dedup Read",
-                slug="Dedup-Read",
-                description=desc,
-                entry_date=date(2025, 11, 1),
-                domain="example.com",
-            )
-        text = idx.read_text(encoding="utf-8")
-        # De-dupes by /consuming/<slug>; one bullet, latest desc, with domain.
-        assert text.count("](/consuming/Dedup-Read)") == 1, text
-        assert "](/consuming/Dedup-Read)** (example.com) - second" in text, text
-        assert "first" not in text.split("Dedup-Read", 1)[1].split("\n", 1)[0]
