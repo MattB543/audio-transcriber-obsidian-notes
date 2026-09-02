@@ -328,16 +328,16 @@ def _site_url_path(subdir: str) -> str:
 
 
 def _section_url_path() -> str:
-    """Public URL path of the clippings section, e.g. ``/consuming/``.
+    """Public URL path of the clippings section, e.g. ``/links-and-tweets/``.
 
     Derived from ``config.SITE_CONSUMING_DIR`` relative to ``config.SITE_ROOT``
     -- the same setting that decides where the pages are written -- so the
-    directory and every link into it (back links, permalinks, feed cards) can
-    never disagree. Falls back to ``/consuming/`` when publishing is disabled.
+    directory and every link into it (back links, permalinks) can never
+    disagree. Falls back to the default section when publishing is disabled.
     """
     root, section = config.SITE_ROOT, config.SITE_CONSUMING_DIR
     if root is None or section is None:
-        return "/consuming/"
+        return "/links-and-tweets/"
     try:
         rel = Path(section).resolve().relative_to(Path(root).resolve())
     except ValueError:
@@ -442,7 +442,7 @@ def _build_tweet_md(
     clipping_body: str,
     back_link: str = "/consuming/",
     back_text: str = "Consuming",
-) -> tuple[str, list, dict]:
+) -> str:
     """Build a /consuming page for an X bookmark, rendered as real tweet cards.
 
     Deliberately unlike :func:`_build_consuming_md`: no mirrored-prose preview,
@@ -506,9 +506,7 @@ def _build_tweet_md(
             f'<p class="tw-source"><a href="{href}" rel="noopener nofollow">View on X →</a></p>'
         )
         lines.append("")
-    # Thread + sidecar go back to the caller so the feed card can be rendered
-    # once slug-collision resolution has settled the permalink.
-    return "\n".join(lines), tweets, sidecar
+    return "\n".join(lines)
 
 
 def _build_consuming_md(
@@ -1548,7 +1546,7 @@ def publish_clipping(
     # An X bookmark is a tweet, not an article: it gets tweet cards, a thread
     # fold, and playable video rather than a faded prose preview.
     if tweet.is_tweet_clipping(fm, source_url):
-        consuming_md, _tweets, _sidecar = _build_tweet_md(
+        consuming_md = _build_tweet_md(
             title=source_title,
             description=description,
             comment=comment,

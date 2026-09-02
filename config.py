@@ -46,7 +46,7 @@ TRANSCRIPT_DIR: Path = AUDIO_DIR / os.environ.get(
 )
 DAILY_DIR: Path = VAULT_ROOT / os.environ.get("NOTES_DAILY_SUBDIR", "Daily Notes")
 # Obsidian web-clippings folder. Clippings tagged `#publish` are mirrored to the
-# site's /consuming section (see publisher.publish.publish_clipping). Unlike the
+# site's /links-and-tweets section (see publisher.publish.publish_clipping). Unlike the
 # other vault subdirs we do NOT auto-create this on import (see the dir-creation
 # guard at the bottom): not every vault has a clippings folder, and we only read
 # from it -- never write -- so a phantom empty dir would be misleading.
@@ -73,9 +73,9 @@ SITE_NOTES_DIR: Path | None = (
     else None
 )
 # Where mirrored web clippings are dropped inside the site repo (the
-# /consuming section). None when publishing is disabled, like SITE_NOTES_DIR.
+# /links-and-tweets section). None when publishing is disabled, like SITE_NOTES_DIR.
 SITE_CONSUMING_DIR: Path | None = (
-    SITE_ROOT / os.environ.get("NOTES_SITE_CONSUMING_SUBDIR", "src/pages/consuming")
+    SITE_ROOT / os.environ.get("NOTES_SITE_CONSUMING_SUBDIR", "src/pages/links-and-tweets")
     if SITE_ROOT is not None
     else None
 )
@@ -84,7 +84,7 @@ SITE_CONSUMING_DIR: Path | None = (
 # derived from SITE_CONSUMING_DIR (see publisher.publish._section_url_path),
 # so the directory and the links into it can never disagree.
 SITE_CONSUMING_BACKTEXT: str = (
-    os.environ.get("NOTES_SITE_CONSUMING_BACKTEXT", "").strip() or "Consuming"
+    os.environ.get("NOTES_SITE_CONSUMING_BACKTEXT", "").strip() or "Links & tweets"
 )
 # Name of the clipping frontmatter field holding the user's commentary. The
 # clipping page renders this under a "## My commentary" heading when present.

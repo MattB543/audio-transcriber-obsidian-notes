@@ -247,6 +247,19 @@ class TestHelpers:
         assert _consuming_slugify("   ") == "clipping"
         assert _consuming_slugify("———") == "clipping"
 
+    def test_section_url_path_follows_site_consuming_dir(self, monkeypatch):
+        """The URL prefix is derived from where the pages are written, so the
+        directory and the links into it can never disagree."""
+        monkeypatch.setattr(config, "SITE_ROOT", Path("C:/site"))
+        monkeypatch.setattr(
+            config, "SITE_CONSUMING_DIR", Path("C:/site/src/pages/links-and-tweets")
+        )
+        assert publish_mod._section_url_path() == "/links-and-tweets/"
+        monkeypatch.setattr(config, "SITE_CONSUMING_DIR", Path("C:/site/src/pages/consuming"))
+        assert publish_mod._section_url_path() == "/consuming/"
+        monkeypatch.setattr(config, "SITE_CONSUMING_DIR", None)
+        assert publish_mod._section_url_path() == "/links-and-tweets/"
+
     def test_strip_wikilink_plain(self):
         assert _strip_wikilink("[[Lizka]]") == "Lizka"
 
@@ -600,7 +613,7 @@ class TestPublishClippingGit:
         remote_log = _git(["log", "--oneline"], cwd=tmp_env.bare).stdout
         assert "consuming: AI Tools for Existential Security" in remote_log
 
-        # The commit included BOTH the page and the index.
+        # The commit is the page alone; no index is edited any more.
         files = _git(
             ["show", "--name-only", "--pretty=format:", "HEAD"], cwd=tmp_env.site
         ).stdout

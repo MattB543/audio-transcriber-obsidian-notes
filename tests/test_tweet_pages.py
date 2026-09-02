@@ -29,27 +29,20 @@ def _build():
     )
 
 
-def test_build_tweet_md_returns_page_and_thread():
-    """The builder hands back (markdown, tweets, sidecar).
-
-    Regression: it once returned only the markdown, so the call site's
-    three-way unpack raised `ValueError: too many values to unpack` -- and
-    because a str IS iterable, the failure surfaced as an unpack error rather
-    than a TypeError, on every publish.
-    """
-    out = _build()
-    assert isinstance(out, tuple) and len(out) == 3, "expected (md, tweets, sidecar)"
-    md, tweets, sidecar = out
+def test_build_tweet_md_returns_the_page():
+    """The builder returns the page markdown and nothing else. (It used to
+    hand back the parsed thread too, for a feed card the site now builds
+    itself; a mismatch between that tuple and its call site once broke every
+    tweet publish, so the shape is pinned here.)"""
+    md = _build()
     assert isinstance(md, str) and md.startswith("---")
-    assert isinstance(tweets, list) and tweets
-    assert isinstance(sidecar, dict)
 
 
 def test_page_frontmatter_feeds_the_site_index():
     """The site builds /links-and-tweets from each page's frontmatter: `kind`
     tells it to lift the bookmarked tweet's HTML, `sourceUrl` is what a click
     opens, `created` is the sort key."""
-    md, _, _ = _build()
+    md = _build()
     fm = md.split("---", 2)[1]
     assert "kind: tweet" in fm
     assert f'sourceUrl: "{TWEET_URL}"' in fm
