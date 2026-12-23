@@ -26,7 +26,7 @@ import signal
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, NamedTuple, TypedDict
+from typing import Iterable, TypedDict
 
 import yaml
 
@@ -459,44 +459,10 @@ def _iter_candidate_clippings(clippings_dir: Path) -> Iterable[Path]:
         yield p
 
 
-class _FileFacts(NamedTuple):
-    """What a scan needs to know about one source file."""
-
-    stamp: tuple[int, int]  # (mtime_ns, size) the facts were read at
-    has_tag: bool
-    content_hash: str | None  # only computed when has_tag
-
-
-# Facts from earlier passes, so an unchanged file is not read again. It holds
-# only what comes from the FILE; the ledgers are consulted fresh every pass.
-ScanCache = dict[Path, _FileFacts]
-
-
-def _file_facts(path: Path, cache: ScanCache | None) -> _FileFacts | None:
-    """Read (or recall) a file's facts. None if it can't be read."""
-    try:
-        # Stat BEFORE reading: if the file changes in between, the stamp is
-        # already out of date and the next pass reads it again.
-        st = path.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
-        if cache is not None:
-            known = cache.get(path)
-            if known is not None and known.stamp == stamp:
-                return known
-        md = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("Could not read %s: %s", path, exc)
-        return None
-    try:
-        has_tag = _has_publish_tag(md)
-    except yaml.YAMLError as exc:
-        logger.warning("Skipping %s: bad YAML (%s)", path, exc)
-        return None
-    content_hash = _hash_for_source(path) if has_tag else None
-    facts = _FileFacts(stamp, has_tag, content_hash)
-    if cache is not None and (content_hash is not None or not has_tag):
-        cache[path] = facts
-    return facts
+# Files the last look found nothing to do for: path -> (mtime_ns, size, ledger
+# hash) at that moment. It can only ever SKIP a file. Anything that might be
+# published is read fresh, so a tag removed since is always respected.
+ScanCache = dict[Path, tuple[int, int, "str | None"]]
 
 
 def _is_publishable(
@@ -524,12 +490,28 @@ def _is_publishable(
             path,
         )
         return False
-    facts = _file_facts(path, cache)
-    if facts is None or not facts.has_tag:
+    prev_hash = ledger.hash_for_source(path)
+    try:
+        # Stat BEFORE reading: if the file changes in between, this state is
+        # already out of date and the next pass reads it again.
+        st = path.stat()
+        state = (st.st_mtime_ns, st.st_size, prev_hash)
+        if cache is not None and cache.get(path) == state:
+            return False
+        md = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Could not read %s: %s", path, exc)
+        return False
+    try:
+        if not _has_publish_tag(md):
+            if cache is not None:
+                cache[path] = state
+            return False
+    except yaml.YAMLError as exc:
+        logger.warning("Skipping %s: bad YAML (%s)", path, exc)
         return False
 
     # Has #publish. Decide first-time vs republish-on-change.
-    prev_hash = ledger.hash_for_source(path)
     if prev_hash is None and ledger.contains_source(path):
         # Old ledger entry without hash -- republish once to populate it.
         logger.info(
@@ -541,7 +523,7 @@ def _is_publishable(
         # Never published.
         return True
     # Already published; compare hashes.
-    current_hash = facts.content_hash
+    current_hash = _hash_for_source(path)
     if current_hash is None:
         logger.debug("Could not compute hash for %s; skipping.", path)
         return False
@@ -552,6 +534,8 @@ def _is_publishable(
         )
         return True
     # Content unchanged.
+    if cache is not None:
+        cache[path] = state
     return False
 
 

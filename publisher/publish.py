@@ -55,7 +55,9 @@ class PublishResult(TypedDict):
     """Outcome of a single `publish_note` call.
 
     Status values:
-      - ``published`` -- successful end-to-end publish + push.
+      - ``published`` -- the site has this version: either a successful
+        end-to-end publish + push, or a republish that rendered the page
+        already on origin (nothing pushed; ``reason`` says so).
       - ``skipped``   -- intentionally not published (e.g. transcript section
         empty, source missing a title); no side effects.
       - ``error``     -- recoverable failure (dirty tree, network blip).
@@ -949,10 +951,14 @@ def _current_head(cwd: Path) -> str:
     return proc.stdout.strip()
 
 
-def _nothing_staged(rel_path: str, cwd: Path) -> bool:
-    """True iff the staged copy of ``rel_path`` is identical to HEAD's."""
+def _staged_matches(ref: str, rel_path: str, cwd: Path) -> bool:
+    """True iff the staged copy of ``rel_path`` is identical to ``ref``'s.
+
+    A git error counts as "no": the caller then commits as usual, and that
+    path has its own error handling.
+    """
     return _git_ok(
-        ["diff", "--cached", "--quiet", "--", rel_path], cwd=cwd
+        ["diff", "--cached", "--quiet", ref, "--", rel_path], cwd=cwd
     ).returncode == 0
 
 
@@ -1187,11 +1193,21 @@ def publish_note(
             error=f"git add failed: {stderr or exc}",
         )
 
-    if _nothing_staged(rel_site_path, site_root):
+    if _staged_matches("HEAD", rel_site_path, site_root):
         # The source changed but the page did not (e.g. an edit past the
         # preview cut-off). `git commit` would fail with "nothing to commit";
         # the site is already right, so report success and let the watcher
         # record the new hash instead of retrying forever.
+        if not _staged_matches("origin/main", rel_site_path, site_root):
+            msg = (
+                f"{rel_site_path} is up to date locally but not on origin/main: "
+                f"{site_root} has unpushed commits. Push or drop them; this "
+                "source will be retried."
+            )
+            logger.error(msg)
+            return _result(
+                status="error", slug=slug, site_path=site_path, error=msg
+            )
         logger.info("[publish] %s renders the same page; nothing to push", slug)
         return _result(
             status="published",
@@ -1380,6 +1396,8 @@ def publish_note(
         unrelated = [
             line for line in status_lines
             if _path_from_porcelain(line) != rel_site_path
+            # Our own page, but edited again since we staged it (`MM`/`AM`).
+            or line[1:2] != " "
         ]
         if unrelated:
             recovery_msg = (
@@ -1697,11 +1715,21 @@ def publish_clipping(
             error=f"git add failed: {stderr or exc}",
         )
 
-    if _nothing_staged(rel_site_path, site_root):
+    if _staged_matches("HEAD", rel_site_path, site_root):
         # The source changed but the page did not (e.g. an edit past the
         # preview cut-off). `git commit` would fail with "nothing to commit";
         # the site is already right, so report success and let the watcher
         # record the new hash instead of retrying forever.
+        if not _staged_matches("origin/main", rel_site_path, site_root):
+            msg = (
+                f"{rel_site_path} is up to date locally but not on origin/main: "
+                f"{site_root} has unpushed commits. Push or drop them; this "
+                "source will be retried."
+            )
+            logger.error(msg)
+            return _result(
+                status="error", slug=slug, site_path=site_path, error=msg
+            )
         logger.info("[clipping] %s renders the same page; nothing to push", slug)
         return _result(
             status="published",
@@ -1835,7 +1863,11 @@ def publish_clipping(
         expected = set(rel_paths)
         unrelated = [
             line for line in status_out.splitlines() if line.strip()
-            and _path_from_porcelain(line) not in expected
+            and (
+                _path_from_porcelain(line) not in expected
+                # Our own page, but edited again since we staged it (`MM`/`AM`).
+                or line[1:2] != " "
+            )
         ]
         if unrelated:
             recovery_msg = (

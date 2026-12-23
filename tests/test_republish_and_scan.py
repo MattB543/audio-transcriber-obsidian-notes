@@ -120,24 +120,74 @@ def test_edit_that_does_not_change_the_page_is_a_no_op(tmp_env, monkeypatch):  #
     monkeypatch.setattr(config, "CLIPPING_PREVIEW_CHARS", 60)
     opening = "A sentence that fills the preview. " * 6
     _clipping(tmp_env, opening + "old ending")
-    ledger = PublishedLedger(path=tmp_env.ledger_path)
+    # One ledger and one cache across passes, as in run_forever.
     scan = dict(
         transcript_dir=tmp_env.transcript_dir,
         clippings_dir=tmp_env.clippings_dir,
-        ledger=ledger,
+        ledger=PublishedLedger(path=tmp_env.ledger_path),
+        cache={},
     )
     (first,) = run_once(**scan)
+    assert run_once(**scan) == []  # the published_at write-back is not an edit
     head = _head(tmp_env)
 
     src = _clipping(tmp_env, opening + "NEW ending")
-    assert scan_for_publishable(**scan) == [src]
-    (second,) = run_once(**scan)
+    with _failing("commit"), _failing("push"):  # neither may be attempted
+        (second,) = run_once(**scan)
 
     assert second["status"] == "published", second
     assert second["commit_sha"] == head and _head(tmp_env) == head
     assert first["site_path"].exists() and _status(tmp_env) == ""
-    # The new hash is on record, so the watcher does not come back to it.
-    assert scan_for_publishable(**scan) == []
+    # The new hash is on record, so the watcher does not come back to it...
+    assert run_once(**scan) == []
+    # ...until the page really changes.
+    _clipping(tmp_env, "A different opening. " * 8)
+    assert [r["status"] for r in run_once(**scan)] == ["published"]
+    assert _head(tmp_env) != head and src.exists()
+
+
+def test_unchanged_note_is_a_no_op(tmp_env):  # noqa: F811
+    src = _note(tmp_env, "same text")
+    first = publish_note(src)
+    head = _head(tmp_env)
+    again = publish_note(src, existing_slug=first["slug"])
+    assert again["status"] == "published", again
+    assert _head(tmp_env) == head and _status(tmp_env) == ""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_op_is_refused_while_the_page_is_not_on_origin(tmp_env, kind):  # noqa: F811
+    """Local main already has this version, but it was never pushed."""
+    make, publish = KINDS[kind]
+    first = publish(make(tmp_env, "version one"))
+    src = make(tmp_env, "version two")
+    second = publish(src, existing_slug=first["slug"])
+    _git(["push", "--force", "origin", "HEAD~1:main"], cwd=tmp_env.site)
+    head = _head(tmp_env)
+
+    result = publish(src, existing_slug=first["slug"])
+    assert result["status"] == "error" and "unpushed" in result["error"], result
+    assert _head(tmp_env) == head == second["commit_sha"]
+    assert _status(tmp_env) == ""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_failed_push_keeps_someone_elses_edit(tmp_env, kind):  # noqa: F811
+    make, publish = KINDS[kind]
+    first = publish(make(tmp_env, "version one"))
+    src, page = make(tmp_env, "version two"), first["site_path"]
+    real_ok = publish_mod._git_ok
+
+    def push_fails_after_an_edit(args, cwd):
+        if args and args[0] == "push":
+            page.write_text("edited by hand", encoding="utf-8")
+            return subprocess.CompletedProcess(["git", *args], 1, "", "simulated")
+        return real_ok(args, cwd)
+
+    with patch.object(publish_mod, "_git_ok", side_effect=push_fails_after_an_edit):
+        result = publish(src, existing_slug=first["slug"])
+    assert result["status"] == "manual_recovery", result
+    assert page.read_text(encoding="utf-8") == "edited by hand"
 
 
 class TestLedgerLookup:
@@ -192,27 +242,55 @@ class TestScanCache:
         run.ledger, run.blocked = ledger, blocked
         return run
 
-    def test_unchanged_files_are_not_read_again(self, tmp_env, scan):  # noqa: F811
+    def _publish(self, scan, src: Path) -> None:
+        scan.ledger.mark_published(
+            src.stem, site_path=src, commit_sha="c", source=src,
+            content_hash=watcher_mod._hash_for_source(src),
+        )
+
+    def test_settled_files_are_not_read_again(self, tmp_env, scan):  # noqa: F811
         _make_clipping(tmp_env.clippings_dir, "untagged", publish=False)
-        tagged = _make_clipping(tmp_env.clippings_dir, "tagged")
-        assert scan() == [tagged]
+        self._publish(scan, _make_clipping(tmp_env.clippings_dir, "published"))
+        assert scan() == []
         with patch.object(Path, "read_text", side_effect=AssertionError("re-read")):
-            assert scan() == [tagged]
+            assert scan() == []
+
+    def test_removed_tag_is_respected_even_if_the_file_looks_the_same(
+        self, tmp_env, scan  # noqa: F811
+    ):
+        """Same size, same mtime (a sync or restore can do that): the decision
+        to publish must still come from the file, never from memory."""
+        src = _make_clipping(tmp_env.clippings_dir, "clip")
+        assert scan() == [src]
+        st, text = src.stat(), src.read_text(encoding="utf-8")
+        src.write_text(text.replace("publish]", "private]"), encoding="utf-8")
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert (src.stat().st_size, src.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+        assert scan() == []
+
+    def test_same_length_edit_is_noticed(self, tmp_env, scan):  # noqa: F811
+        src = _make_clipping(tmp_env.clippings_dir, "clip", body="body v1")
+        self._publish(scan, src)
+        assert scan() == []
+        st = src.stat()
+        src.write_text(
+            src.read_text(encoding="utf-8").replace("v1", "v2"), encoding="utf-8"
+        )
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert src.stat().st_size == st.st_size
+        assert scan() == [src]
 
     def test_adding_the_tag_or_editing_is_noticed(self, tmp_env, scan):  # noqa: F811
         src = _make_clipping(tmp_env.clippings_dir, "clip", publish=False)
         assert scan() == []
         _make_clipping(tmp_env.clippings_dir, "clip", publish=True)
         assert scan() == [src]
-        scan.ledger.mark_published(
-            "clip", site_path=src, commit_sha="c", source=src,
-            content_hash=watcher_mod._hash_for_source(src),
-        )
+        self._publish(scan, src)
         assert scan() == []  # the ledger is consulted fresh, not cached
         _make_clipping(tmp_env.clippings_dir, "clip", body="edited")
         assert scan() == [src]
 
-    def test_blocking_applies_to_a_cached_file(self, tmp_env, scan):  # noqa: F811
+    def test_blocking_is_checked_every_pass(self, tmp_env, scan):  # noqa: F811
         src = _make_clipping(tmp_env.clippings_dir, "clip")
         assert scan() == [src]
         scan.blocked.block(src, error="x", slug=None, commit_sha=None)
