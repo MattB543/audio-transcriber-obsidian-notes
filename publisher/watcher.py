@@ -26,7 +26,7 @@ import signal
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, TypedDict
+from typing import Iterable, NamedTuple, TypedDict
 
 import yaml
 
@@ -139,12 +139,16 @@ class PublishedLedger:
     def __init__(self, path: Path | None = None) -> None:
         self.path: Path = Path(path) if path is not None else config.PUBLISHED_LEDGER
         self._data: dict[str, LedgerEntry] = {}
+        # Resolved source path -> slug; built on first lookup, dropped whenever
+        # `_data` changes. See `_slug_index`.
+        self._slug_by_source: dict[Path, str] | None = None
         self.load()
 
     # -- persistence --------------------------------------------------------
 
     def load(self) -> None:
         """Load from disk. If the file is missing or malformed, start empty."""
+        self._slug_by_source = None
         if not self.path.exists():
             self._data = {}
             return
@@ -183,17 +187,30 @@ class PublishedLedger:
         """True iff the given transcript file has already been published."""
         return self._entry_for_source(source_path) is not None
 
+    def _slug_index(self) -> dict[Path, str]:
+        """Map each entry's resolved source path to its slug.
+
+        Resolving a path hits the disk. Doing it for every entry on every
+        lookup made one scan cost (files x entries) resolves: over a minute of
+        CPU per poll at ~800 published notes. If two entries share a source,
+        the first one wins.
+        """
+        if self._slug_by_source is None:
+            index: dict[Path, str] = {}
+            for slug, entry in self._data.items():
+                source = Path(entry.get("source", ""))
+                try:
+                    source = source.resolve()
+                except OSError:
+                    pass  # compare the path as recorded
+                index.setdefault(source, slug)
+            self._slug_by_source = index
+        return self._slug_by_source
+
     def _entry_for_source(self, source_path: Path) -> LedgerEntry | None:
         """Return the ledger entry whose `source` resolves to `source_path`."""
-        target = str(source_path.resolve())
-        for entry in self._data.values():
-            try:
-                if Path(entry.get("source", "")).resolve() == Path(target):
-                    return entry
-            except OSError:
-                if entry.get("source") == target:
-                    return entry
-        return None
+        slug = self.slug_for_source(source_path)
+        return None if slug is None else self._data[slug]
 
     def hash_for_source(self, source_path: Path) -> str | None:
         """Return the stored content_hash for a previously-published source,
@@ -212,15 +229,7 @@ class PublishedLedger:
         so a republish OVERWRITES the existing `<slug>.md` instead of creating
         `<slug>-2.md` and looping.
         """
-        target = str(source_path.resolve())
-        for slug, entry in self._data.items():
-            try:
-                if Path(entry.get("source", "")).resolve() == Path(target):
-                    return slug
-            except OSError:
-                if entry.get("source") == target:
-                    return slug
-        return None
+        return self._slug_index().get(source_path.resolve())
 
     def contains_slug(self, slug: str) -> bool:
         return slug in self._data
@@ -244,6 +253,7 @@ class PublishedLedger:
         if content_hash:
             entry["content_hash"] = content_hash
         self._data[slug] = entry
+        self._slug_by_source = None
         self.save()
 
     def as_dict(self) -> dict[str, LedgerEntry]:
@@ -346,7 +356,8 @@ class BlockedLedger:
             return str(source_path)
 
     def contains_source(self, source_path: Path) -> bool:
-        return self._key(source_path) in self._data
+        # Usually empty, so skip resolving the path (a disk hit per file).
+        return bool(self._data) and self._key(source_path) in self._data
 
     def block(
         self,
@@ -448,11 +459,52 @@ def _iter_candidate_clippings(clippings_dir: Path) -> Iterable[Path]:
         yield p
 
 
+class _FileFacts(NamedTuple):
+    """What a scan needs to know about one source file."""
+
+    stamp: tuple[int, int]  # (mtime_ns, size) the facts were read at
+    has_tag: bool
+    content_hash: str | None  # only computed when has_tag
+
+
+# Facts from earlier passes, so an unchanged file is not read again. It holds
+# only what comes from the FILE; the ledgers are consulted fresh every pass.
+ScanCache = dict[Path, _FileFacts]
+
+
+def _file_facts(path: Path, cache: ScanCache | None) -> _FileFacts | None:
+    """Read (or recall) a file's facts. None if it can't be read."""
+    try:
+        # Stat BEFORE reading: if the file changes in between, the stamp is
+        # already out of date and the next pass reads it again.
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        if cache is not None:
+            known = cache.get(path)
+            if known is not None and known.stamp == stamp:
+                return known
+        md = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Could not read %s: %s", path, exc)
+        return None
+    try:
+        has_tag = _has_publish_tag(md)
+    except yaml.YAMLError as exc:
+        logger.warning("Skipping %s: bad YAML (%s)", path, exc)
+        return None
+    content_hash = _hash_for_source(path) if has_tag else None
+    facts = _FileFacts(stamp, has_tag, content_hash)
+    if cache is not None and (content_hash is not None or not has_tag):
+        cache[path] = facts
+    return facts
+
+
 def _is_publishable(
     path: Path,
     *,
     ledger: PublishedLedger,
     blocked_ledger: BlockedLedger,
+    cache: ScanCache | None = None,
 ) -> bool:
     """Decide whether a single candidate `.md` should be (re)published now.
 
@@ -472,16 +524,8 @@ def _is_publishable(
             path,
         )
         return False
-    try:
-        md = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("Could not read %s: %s", path, exc)
-        return False
-    try:
-        if not _has_publish_tag(md):
-            return False
-    except yaml.YAMLError as exc:
-        logger.warning("Skipping %s: bad YAML (%s)", path, exc)
+    facts = _file_facts(path, cache)
+    if facts is None or not facts.has_tag:
         return False
 
     # Has #publish. Decide first-time vs republish-on-change.
@@ -497,7 +541,7 @@ def _is_publishable(
         # Never published.
         return True
     # Already published; compare hashes.
-    current_hash = _hash_for_source(path)
+    current_hash = facts.content_hash
     if current_hash is None:
         logger.debug("Could not compute hash for %s; skipping.", path)
         return False
@@ -517,6 +561,7 @@ def scan_for_publishable(
     clippings_dir: Path | None = None,
     ledger: PublishedLedger | None = None,
     blocked_ledger: BlockedLedger | None = None,
+    cache: ScanCache | None = None,
 ) -> list[Path]:
     """Return transcript AND clipping md files that should be (re)published now.
 
@@ -531,6 +576,9 @@ def scan_for_publishable(
     not retry a publish that left the local repo in an unsafe-to-auto-touch
     state. To unblock, call :func:`clear_blocked` or edit the blocked
     ledger file directly.
+
+    Pass the same ``cache`` on every pass to skip re-reading files that have
+    not changed; without one, every file is read.
     """
     transcript_dir = transcript_dir or config.TRANSCRIPT_DIR
     if clippings_dir is None:
@@ -542,12 +590,14 @@ def scan_for_publishable(
 
     out: list[Path] = []
     for path in _iter_candidate_files(transcript_dir):
-        if _is_publishable(path, ledger=ledger, blocked_ledger=blocked_ledger):
+        if _is_publishable(
+            path, ledger=ledger, blocked_ledger=blocked_ledger, cache=cache
+        ):
             out.append(path)
     if clippings_dir is not None:
         for path in _iter_candidate_clippings(Path(clippings_dir)):
             if _is_publishable(
-                path, ledger=ledger, blocked_ledger=blocked_ledger
+                path, ledger=ledger, blocked_ledger=blocked_ledger, cache=cache
             ):
                 out.append(path)
     return out
@@ -654,9 +704,10 @@ def run_once(
     clippings_dir: Path | None = None,
     ledger: PublishedLedger | None = None,
     blocked_ledger: BlockedLedger | None = None,
+    cache: ScanCache | None = None,
 ) -> list[PublishResult]:
     """Do a single scan + publish pass (notes AND clippings). Returns all
-    results (errors included)."""
+    results (errors included). ``cache`` is passed on to the scan."""
     ledger = ledger or PublishedLedger()
     blocked_ledger = blocked_ledger or BlockedLedger(
         path=_blocked_ledger_path(ledger.path)
@@ -669,6 +720,7 @@ def run_once(
         clippings_dir=clippings_dir,
         ledger=ledger,
         blocked_ledger=blocked_ledger,
+        cache=cache,
     )
     if not candidates:
         logger.debug(
@@ -720,6 +772,7 @@ def run_forever(
         clippings_dir = getattr(config, "CLIPPINGS_DIR", None)
     ledger = PublishedLedger()
     blocked_ledger = BlockedLedger(path=_blocked_ledger_path(ledger.path))
+    cache: ScanCache = {}
 
     # Install signal handlers (best effort; on Windows SIGTERM may be unavailable).
     try:
@@ -747,6 +800,7 @@ def run_forever(
                 clippings_dir=clippings_dir,
                 ledger=ledger,
                 blocked_ledger=blocked_ledger,
+                cache=cache,
             )
         except Exception:  # noqa: BLE001
             logger.exception("Unhandled error in watcher tick; continuing.")

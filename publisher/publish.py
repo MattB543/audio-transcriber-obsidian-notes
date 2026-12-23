@@ -949,6 +949,30 @@ def _current_head(cwd: Path) -> str:
     return proc.stdout.strip()
 
 
+def _nothing_staged(rel_path: str, cwd: Path) -> bool:
+    """True iff the staged copy of ``rel_path`` is identical to HEAD's."""
+    return _git_ok(
+        ["diff", "--cached", "--quiet", "--", rel_path], cwd=cwd
+    ).returncode == 0
+
+
+def _undo_site_write(site_path: Path, previous: bytes | None) -> None:
+    """Put ``site_path`` back the way it was before we wrote it.
+
+    ``previous`` is the file's content from just before the write, or None if
+    it did not exist. The distinction matters: on a REPUBLISH the page is
+    tracked, and deleting it would leave the site repo dirty (`` D page.md``),
+    which makes every later publish refuse to run.
+    """
+    try:
+        if previous is None:
+            site_path.unlink(missing_ok=True)
+        else:
+            site_path.write_bytes(previous)
+    except OSError as exc:
+        logger.warning("Could not restore %s: %s", site_path, exc)
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -1121,10 +1145,18 @@ def publish_note(
 
     # --- 10. copy draft into site ---
     site_path = config.SITE_NOTES_DIR / f"{slug}.md"
+    previous: bytes | None = None
     try:
         config.SITE_NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        previous = site_path.read_bytes() if site_path.exists() else None
+    except OSError as exc:
+        return _result(
+            status="error", slug=slug, error=f"Failed to read site page: {exc}"
+        )
+    try:
         shutil.copy2(draft_path, site_path)
     except OSError as exc:
+        _undo_site_write(site_path, previous)
         return _result(
             status="error", slug=slug, error=f"Failed to copy to site: {exc}"
         )
@@ -1133,23 +1165,21 @@ def publish_note(
     rel_site_path = site_path.relative_to(site_root).as_posix()
     title = str(out_fm["title"])
     commit_message = f"note: {title}"
+    undo_hint = (
+        f"`rm {site_path}`"
+        if previous is None
+        else f"`git checkout HEAD -- {rel_site_path}`"
+    )
 
     try:
         _git(["add", "--", rel_site_path], cwd=site_root)
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
         # Recover the site tree: the file was copied in but never staged, so
-        # it sits in the working tree as an untracked file. Leaving it there
+        # it sits in the working tree as an uncommitted change. Leaving it there
         # makes the next watcher tick's `_working_tree_clean` check fail
         # forever. Mirror the commit-failure branch's cleanup.
-        try:
-            site_path.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.warning(
-                "Could not unlink %s after git add failure: %s",
-                site_path,
-                unlink_exc,
-            )
+        _undo_site_write(site_path, previous)
         return _result(
             status="error",
             slug=slug,
@@ -1157,22 +1187,30 @@ def publish_note(
             error=f"git add failed: {stderr or exc}",
         )
 
+    if _nothing_staged(rel_site_path, site_root):
+        # The source changed but the page did not (e.g. an edit past the
+        # preview cut-off). `git commit` would fail with "nothing to commit";
+        # the site is already right, so report success and let the watcher
+        # record the new hash instead of retrying forever.
+        logger.info("[publish] %s renders the same page; nothing to push", slug)
+        return _result(
+            status="published",
+            slug=slug,
+            reason="Page unchanged; nothing to push.",
+            commit_sha=head_before_commit,
+            site_path=site_path,
+            content_hash=content_hash,
+        )
+
     try:
         _git(["commit", "-m", commit_message], cwd=site_root)
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
-        # Recover the site tree: unstage AND remove the file. If we leave the
-        # file behind, the next watcher tick sees a "dirty tree" and aborts
+        # Recover the site tree: unstage AND undo our write. If we leave the
+        # change behind, the next watcher tick sees a "dirty tree" and aborts
         # forever until the user manually cleans up.
         _git_ok(["reset", "HEAD", "--", rel_site_path], cwd=site_root)
-        try:
-            site_path.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.warning(
-                "Could not unlink %s after commit failure: %s",
-                site_path,
-                unlink_exc,
-            )
+        _undo_site_write(site_path, previous)
         return _result(
             status="error",
             slug=slug,
@@ -1198,7 +1236,7 @@ def publish_note(
             f"(expected parent={head_before_commit}, got parent={parent}); "
             "aborting push. Manual recovery needed: inspect git log in "
             f"{site_root}, then either `git reset --soft {head_before_commit}` "
-            f"and `rm {site_path}` to undo, or `git push origin main` to "
+            f"and {undo_hint} to undo, or `git push origin main` to "
             "accept the commit. After recovery, remove the #publish tag from "
             f"{transcript_md_path} and re-tag to retry."
         )
@@ -1237,7 +1275,7 @@ def publish_note(
         #      rel_site_path shows up, the user has unrelated changes we
         #      must not touch -- bail to manual recovery.
         #   4) Otherwise do a targeted cleanup: unstage rel_site_path and
-        #      unlink the file on disk.
+        #      put the file on disk back as it was (deleted if it was new).
 
         # Step 1: HEAD layout sanity-check.
         ok_parent, parent_out = _try_recovery_git(
@@ -1348,8 +1386,8 @@ def publish_note(
                 f"Push failed AND {site_root} has unrelated uncommitted changes. "
                 f"Refusing to auto-rollback to avoid data loss. Unrelated status "
                 f"lines: {unrelated!r}. Manual recovery: review `git status` in "
-                f"{site_root}. To remove just our note: `git restore --staged "
-                f"{rel_site_path} && rm {site_path}`. To keep the un-pushed "
+                f"{site_root}. To undo just our note: `git restore --staged "
+                f"{rel_site_path}`, then {undo_hint}. To keep the un-pushed "
                 f"commit instead, run `git reset --soft HEAD@{{1}}`. Source "
                 f"transcript: {transcript_md_path}. Original push error: {stderr}"
             )
@@ -1384,19 +1422,12 @@ def publish_note(
                 error=recovery_msg,
             )
 
-        # Only NOW unlink site_path: every recovery git command above
+        # Only NOW undo our write: every recovery git command above
         # returned rc=0.
-        try:
-            site_path.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.warning(
-                "Could not unlink %s after push rollback: %s",
-                site_path,
-                unlink_exc,
-            )
+        _undo_site_write(site_path, previous)
 
         logger.warning(
-            "Push failed; rolled back local commit %s back to %s and removed %s",
+            "Push failed; rolled back local commit %s back to %s and restored %s",
             commit_sha,
             head_before_commit,
             rel_site_path,
@@ -1628,10 +1659,18 @@ def publish_clipping(
 
     # --- 8. copy draft into the site /consuming dir ---
     site_path = consuming_dir / f"{slug}.md"
+    previous: bytes | None = None
     try:
         consuming_dir.mkdir(parents=True, exist_ok=True)
+        previous = site_path.read_bytes() if site_path.exists() else None
+    except OSError as exc:
+        return _result(
+            status="error", slug=slug, error=f"Failed to read site page: {exc}"
+        )
+    try:
         shutil.copy2(draft_path, site_path)
     except OSError as exc:
+        _undo_site_write(site_path, previous)
         return _result(
             status="error", slug=slug, error=f"Failed to copy to site: {exc}"
         )
@@ -1644,19 +1683,11 @@ def publish_clipping(
     rel_paths = [rel_site_path]
     commit_message = f"consuming: {source_title}"
 
-    def _cleanup_page() -> None:
-        """Best-effort: remove the page so the tree is clean again after an
-        add/commit failure."""
-        try:
-            site_path.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.warning("Could not unlink %s: %s", site_path, unlink_exc)
-
     try:
         _git(["add", "--", *rel_paths], cwd=site_root)
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
-        _cleanup_page()
+        _undo_site_write(site_path, previous)
         # Unstage anything that did get staged before the failure.
         _git_ok(["reset", "HEAD", "--", *rel_paths], cwd=site_root)
         return _result(
@@ -1666,12 +1697,27 @@ def publish_clipping(
             error=f"git add failed: {stderr or exc}",
         )
 
+    if _nothing_staged(rel_site_path, site_root):
+        # The source changed but the page did not (e.g. an edit past the
+        # preview cut-off). `git commit` would fail with "nothing to commit";
+        # the site is already right, so report success and let the watcher
+        # record the new hash instead of retrying forever.
+        logger.info("[clipping] %s renders the same page; nothing to push", slug)
+        return _result(
+            status="published",
+            slug=slug,
+            reason="Page unchanged; nothing to push.",
+            commit_sha=head_before_commit,
+            site_path=site_path,
+            content_hash=content_hash,
+        )
+
     try:
         _git(["commit", "-m", commit_message], cwd=site_root)
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or "").strip()
         _git_ok(["reset", "HEAD", "--", *rel_paths], cwd=site_root)
-        _cleanup_page()
+        _undo_site_write(site_path, previous)
         return _result(
             status="error",
             slug=slug,
@@ -1805,7 +1851,7 @@ def publish_clipping(
                 commit_sha=commit_sha, error=recovery_msg,
             )
 
-        # Targeted cleanup: unstage our files, remove the page.
+        # Targeted cleanup: unstage our files, put the page back as it was.
         ok_unstage, unstage_out = _try_recovery_git(
             ["reset", "HEAD", "--", *rel_paths], site_root, "unstage-our-files"
         )
@@ -1823,16 +1869,10 @@ def publish_clipping(
                 commit_sha=commit_sha, error=recovery_msg,
             )
 
-        try:
-            site_path.unlink(missing_ok=True)
-        except OSError as unlink_exc:
-            logger.warning(
-                "Could not unlink %s after push rollback: %s",
-                site_path, unlink_exc,
-            )
+        _undo_site_write(site_path, previous)
 
         logger.warning(
-            "Push failed; rolled back local commit %s back to %s and removed %s",
+            "Push failed; rolled back local commit %s back to %s and restored %s",
             commit_sha, head_before_commit, rel_site_path,
         )
         return _result(
