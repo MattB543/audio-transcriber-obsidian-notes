@@ -329,6 +329,8 @@ class TestScanCache:
             return real(self, *args, **kwargs)
 
         scan.ledger._data["old"] = {"source": str(bad)}
+        # A non-empty blocked ledger makes that check resolve paths as well.
+        scan.blocked.block(tmp_env.tmp_path / "x.md", error="x", slug=None, commit_sha=None)
         monkeypatch.setattr(Path, "resolve", resolve)
         assert scan() == [good]
 

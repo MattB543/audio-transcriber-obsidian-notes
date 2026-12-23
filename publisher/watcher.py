@@ -352,7 +352,7 @@ class BlockedLedger:
     def _key(source_path: Path) -> str:
         try:
             return str(Path(source_path).resolve())
-        except OSError:
+        except (OSError, RuntimeError):  # RuntimeError: symlink loop
             return str(source_path)
 
     def contains_source(self, source_path: Path) -> bool:
