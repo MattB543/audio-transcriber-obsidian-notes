@@ -951,15 +951,13 @@ def _current_head(cwd: Path) -> str:
     return proc.stdout.strip()
 
 
-def _staged_matches(ref: str, rel_path: str, cwd: Path) -> bool:
-    """True iff the staged copy of ``rel_path`` is identical to ``ref``'s.
+def _page_matches(ref: str, rel_path: str, cwd: Path) -> bool:
+    """True iff the page on disk is identical to the one in commit ``ref``.
 
-    A git error counts as "no": the caller then commits as usual, and that
-    path has its own error handling.
+    A git error counts as "no", which is the safe answer for every caller.
+    Only meaningful for a page ``ref`` contains: git ignores untracked files.
     """
-    return _git_ok(
-        ["diff", "--cached", "--quiet", ref, "--", rel_path], cwd=cwd
-    ).returncode == 0
+    return _git_ok(["diff", "--quiet", ref, "--", rel_path], cwd=cwd).returncode == 0
 
 
 def _undo_site_write(site_path: Path, previous: bytes | None) -> None:
@@ -1193,12 +1191,12 @@ def publish_note(
             error=f"git add failed: {stderr or exc}",
         )
 
-    if _staged_matches("HEAD", rel_site_path, site_root):
+    if previous is not None and _page_matches("HEAD", rel_site_path, site_root):
         # The source changed but the page did not (e.g. an edit past the
         # preview cut-off). `git commit` would fail with "nothing to commit";
         # the site is already right, so report success and let the watcher
         # record the new hash instead of retrying forever.
-        if not _staged_matches("origin/main", rel_site_path, site_root):
+        if not _page_matches("origin/main", rel_site_path, site_root):
             msg = (
                 f"{rel_site_path} is up to date locally but not on origin/main: "
                 f"{site_root} has unpushed commits. Push or drop them; this "
@@ -1396,8 +1394,6 @@ def publish_note(
         unrelated = [
             line for line in status_lines
             if _path_from_porcelain(line) != rel_site_path
-            # Our own page, but edited again since we staged it (`MM`/`AM`).
-            or line[1:2] != " "
         ]
         if unrelated:
             recovery_msg = (
@@ -1416,6 +1412,20 @@ def publish_note(
                 site_path=site_path,
                 commit_sha=commit_sha,
                 error=recovery_msg,
+            )
+
+        if not _page_matches(commit_sha, rel_site_path, site_root):
+            recovery_msg = (
+                f"Push failed AND {rel_site_path} was edited in the meantime. "
+                f"Refusing to undo our commit's change over that edit. Manual "
+                f"recovery: review `git diff HEAD -- {rel_site_path}` in "
+                f"{site_root} and keep what you need. Source transcript: "
+                f"{transcript_md_path}. Original push error: {stderr}"
+            )
+            logger.error(recovery_msg)
+            return _result(
+                status="manual_recovery", slug=slug, site_path=site_path,
+                commit_sha=commit_sha, error=recovery_msg,
             )
 
         # Step 4: targeted cleanup of our file only.
@@ -1715,12 +1725,12 @@ def publish_clipping(
             error=f"git add failed: {stderr or exc}",
         )
 
-    if _staged_matches("HEAD", rel_site_path, site_root):
+    if previous is not None and _page_matches("HEAD", rel_site_path, site_root):
         # The source changed but the page did not (e.g. an edit past the
         # preview cut-off). `git commit` would fail with "nothing to commit";
         # the site is already right, so report success and let the watcher
         # record the new hash instead of retrying forever.
-        if not _staged_matches("origin/main", rel_site_path, site_root):
+        if not _page_matches("origin/main", rel_site_path, site_root):
             msg = (
                 f"{rel_site_path} is up to date locally but not on origin/main: "
                 f"{site_root} has unpushed commits. Push or drop them; this "
@@ -1863,11 +1873,7 @@ def publish_clipping(
         expected = set(rel_paths)
         unrelated = [
             line for line in status_out.splitlines() if line.strip()
-            and (
-                _path_from_porcelain(line) not in expected
-                # Our own page, but edited again since we staged it (`MM`/`AM`).
-                or line[1:2] != " "
-            )
+            and _path_from_porcelain(line) not in expected
         ]
         if unrelated:
             recovery_msg = (
@@ -1876,6 +1882,20 @@ def publish_clipping(
                 f"lines: {unrelated!r}. Manual recovery: review `git status` in "
                 f"{site_root}. Source clipping: {clipping_md_path}. Original "
                 f"push error: {stderr}"
+            )
+            logger.error(recovery_msg)
+            return _result(
+                status="manual_recovery", slug=slug, site_path=site_path,
+                commit_sha=commit_sha, error=recovery_msg,
+            )
+
+        if not _page_matches(commit_sha, rel_site_path, site_root):
+            recovery_msg = (
+                f"Push failed AND {rel_site_path} was edited in the meantime. "
+                f"Refusing to undo our commit's change over that edit. Manual "
+                f"recovery: review `git diff HEAD -- {rel_site_path}` in "
+                f"{site_root} and keep what you need. Source clipping: "
+                f"{clipping_md_path}. Original push error: {stderr}"
             )
             logger.error(recovery_msg)
             return _result(

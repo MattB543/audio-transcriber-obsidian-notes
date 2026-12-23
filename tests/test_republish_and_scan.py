@@ -171,8 +171,9 @@ def test_no_op_is_refused_while_the_page_is_not_on_origin(tmp_env, kind):  # noq
     assert _status(tmp_env) == ""
 
 
+@pytest.mark.parametrize("staged", [False, True])
 @pytest.mark.parametrize("kind", KINDS)
-def test_failed_push_keeps_someone_elses_edit(tmp_env, kind):  # noqa: F811
+def test_failed_push_keeps_someone_elses_edit(tmp_env, kind, staged):  # noqa: F811
     make, publish = KINDS[kind]
     first = publish(make(tmp_env, "version one"))
     src, page = make(tmp_env, "version two"), first["site_path"]
@@ -181,6 +182,8 @@ def test_failed_push_keeps_someone_elses_edit(tmp_env, kind):  # noqa: F811
     def push_fails_after_an_edit(args, cwd):
         if args and args[0] == "push":
             page.write_text("edited by hand", encoding="utf-8")
+            if staged:
+                _git(["add", "-A"], cwd=tmp_env.site)
             return subprocess.CompletedProcess(["git", *args], 1, "", "simulated")
         return real_ok(args, cwd)
 
@@ -188,6 +191,28 @@ def test_failed_push_keeps_someone_elses_edit(tmp_env, kind):  # noqa: F811
         result = publish(src, existing_slug=first["slug"])
     assert result["status"] == "manual_recovery", result
     assert page.read_text(encoding="utf-8") == "edited by hand"
+
+
+@pytest.mark.parametrize("republish", [False, True])
+def test_page_unstaged_by_someone_else_is_not_reported_published(
+    tmp_env, republish  # noqa: F811
+):
+    slug = None
+    if republish:
+        slug = publish_clipping(_clipping(tmp_env, "version one"))["slug"]
+    src, head = _clipping(tmp_env, "version two"), _head(tmp_env)
+    real = publish_mod._git
+
+    def add_then_unstage(args, cwd):
+        done = real(args, cwd)
+        if args and args[0] == "add":
+            real(["reset", "-q"], cwd)
+        return done
+
+    with patch.object(publish_mod, "_git", side_effect=add_then_unstage):
+        result = publish_clipping(src, existing_slug=slug)
+    assert result["status"] == "error", result
+    assert _head(tmp_env) == head and _status(tmp_env) == ""
 
 
 class TestLedgerLookup:
@@ -289,6 +314,23 @@ class TestScanCache:
         assert scan() == []  # the ledger is consulted fresh, not cached
         _make_clipping(tmp_env.clippings_dir, "clip", body="edited")
         assert scan() == [src]
+
+    def test_one_unresolvable_path_does_not_stop_the_scan(
+        self, tmp_env, scan, monkeypatch  # noqa: F811
+    ):
+        """A symlink loop makes Path.resolve raise RuntimeError on 3.11."""
+        bad = _make_clipping(tmp_env.clippings_dir, "a_bad")
+        good = _make_clipping(tmp_env.clippings_dir, "good")
+        real = Path.resolve
+
+        def resolve(self, *args, **kwargs):
+            if self.name == bad.name:
+                raise RuntimeError("Symlink loop")
+            return real(self, *args, **kwargs)
+
+        scan.ledger._data["old"] = {"source": str(bad)}
+        monkeypatch.setattr(Path, "resolve", resolve)
+        assert scan() == [good]
 
     def test_blocking_is_checked_every_pass(self, tmp_env, scan):  # noqa: F811
         src = _make_clipping(tmp_env.clippings_dir, "clip")

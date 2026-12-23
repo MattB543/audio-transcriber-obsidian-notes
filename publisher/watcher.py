@@ -201,7 +201,7 @@ class PublishedLedger:
                 source = Path(entry.get("source", ""))
                 try:
                     source = source.resolve()
-                except OSError:
+                except (OSError, RuntimeError):  # RuntimeError: symlink loop
                     pass  # compare the path as recorded
                 index.setdefault(source, slug)
             self._slug_by_source = index
@@ -490,16 +490,16 @@ def _is_publishable(
             path,
         )
         return False
-    prev_hash = ledger.hash_for_source(path)
     try:
         # Stat BEFORE reading: if the file changes in between, this state is
         # already out of date and the next pass reads it again.
         st = path.stat()
+        prev_hash = ledger.hash_for_source(path)
         state = (st.st_mtime_ns, st.st_size, prev_hash)
         if cache is not None and cache.get(path) == state:
             return False
         md = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, RuntimeError, UnicodeDecodeError) as exc:
         logger.warning("Could not read %s: %s", path, exc)
         return False
     try:
